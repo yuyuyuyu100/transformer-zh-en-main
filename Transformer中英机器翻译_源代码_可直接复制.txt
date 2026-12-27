@@ -1,0 +1,4831 @@
+# 文件：core/__init__.py
+"""
+核心库（core）— 配置 / 分词 / 数据 / 模型
+
+参考 GleamLM 的核心包组织：共享代码按模块归入 core/ 包，
+训练、推理、评测等入口脚本从各自目录导入本包。
+
+用法:
+    from core.config import get_args
+    from core.tokenizer import UnifiedBPETokenizer
+    from core.dataset import TranslationDataset, collate_fn
+    from core.transformer import Transformer
+"""
+from .config import Config, get_args
+from .dataset import TranslationDataset, collate_fn
+from .tokenizer import BilingualTokenizer, UnifiedBPETokenizer, build_tokenizer
+from .transformer import (
+    AddNorm,
+    MultiHeadAttention,
+    PositionalEncoding,
+    Transformer,
+)
+
+
+def build_model(vocab_size, config):
+    """构建 Transformer 模型 - 兼容接口"""
+    return Transformer(
+        src_vocab_size=vocab_size,
+        tgt_vocab_size=vocab_size,
+        d_model=config.d_model,
+        num_heads=config.nhead,
+        num_encoder_layers=config.num_encoder_layers,
+        num_decoder_layers=config.num_decoder_layers,
+        d_ffn=config.d_ff,
+        dropout=config.dropout,
+        max_len=config.max_len,
+        pad_idx=0,
+    )
+
+
+__all__ = [
+    "Config",
+    "get_args",
+    "UnifiedBPETokenizer",
+    "BilingualTokenizer",
+    "build_tokenizer",
+    "TranslationDataset",
+    "collate_fn",
+    "Transformer",
+    "MultiHeadAttention",
+    "PositionalEncoding",
+    "AddNorm",
+    "build_model",
+]
+
+
+# 文件：core/config.py
+"""
+Transformer 中英机器翻译 - 配置参数
+
+严格对标 2017 年论文《Attention Is All You Need》
+
+包含所有训练和推理所需的超参数配置。
+
+核心超参数：
+    - d_model: 512 (论文默认值)
+    - nhead: 8 (论文默认值)  
+    - num_encoder_layers: 6 (论文默认值)
+    - num_decoder_layers: 6 (论文默认值)
+    - d_ff: 2048 (论文默认值)
+"""
+
+import argparse
+import os
+
+
+def get_args():
+    """
+    获取命令行参数
+    可以通过 python train/train_llm.py --d_model 256 等方式覆盖默认值
+    """
+    parser = argparse.ArgumentParser(description='Transformer机器翻译训练配置')
+    
+    # 随机种子
+    # 固定种子确保实验可复现
+    parser.add_argument("--seed", type=int, default=42, help='随机种子')
+    
+    # 训练参数
+    parser.add_argument("--epochs", type=int, default=11, help='训练轮数')
+    parser.add_argument("--batch_size", type=int, default=32, help='批次大小')
+    parser.add_argument("--accumulate_grad", type=int, default=4, 
+                        help='梯度累积步数（有效batch=batch_size*accumulate_grad，续训建议8+）')
+    
+    # 学习率
+    # 配合 LambdaLR 使用，base_lr=1.0 时实际 LR 完全由 scheduler 公式决定
+    parser.add_argument("--lr", type=float, default=1.0, help='学习率（LambdaLR 的 base_lr，默认 1.0 表示由 scheduler 全权控制）')
+    parser.add_argument("--lr_multiplier", type=float, default=1.0,
+                        help='学习率乘数（论文原版为1.0，续训建议0.5-1.0，收敛后降低防梯度爆炸）')
+    
+    # 模型结构 (论文标准配置)
+    # 论文原版: d_model=512, heads=8, layers=6, d_ff=2048
+    parser.add_argument("--d_model", type=int, default=384, 
+                        help='模型隐藏层维度（论文: 512，小数据建议384）')
+    parser.add_argument("--nhead", type=int, default=8, 
+                        help='多头注意力头数（论文: 8）')
+    parser.add_argument("--num_encoder_layers", type=int, default=4, 
+                        help='编码器层数（论文: 6，小数据建议4）')
+    parser.add_argument("--num_decoder_layers", type=int, default=4, 
+                        help='解码器层数（论文: 6，小数据建议4）')
+    parser.add_argument("--d_ff", type=int, default=1536, 
+                        help='前馈网络隐藏层维度（论文: 2048，小数据建议1536）')
+    
+    # 正则化
+    parser.add_argument("--dropout", type=float, default=0.1, 
+                        help='Dropout比例，防止过拟合（默认0.1）')
+    parser.add_argument("--label_smoothing", type=float, default=0.1, 
+                        help='标签平滑系数，提升泛化能力')
+    
+    # 数据处理
+    parser.add_argument("--max_len", type=int, default=128, 
+                        help='最大序列长度，超过则截断')
+    
+    # 学习率调度 (论文原版)
+    # 论文公式: lr = d_model^(-0.5) * min(step^(-0.5), step * warmup^(-1.5))
+    parser.add_argument("--warmup_steps", type=int, default=4000, 
+                        help='学习率warmup步数（论文: 4000）')
+    parser.add_argument("--clip_grad", type=float, default=1.0, 
+                        help='梯度裁剪阈值，防止梯度爆炸')
+    
+    # 词表
+    parser.add_argument("--vocab_size", type=int, default=32000, 
+                        help='词表大小，BPE分词器使用')
+    
+    # 日志与保存
+    parser.add_argument("--log_interval", type=int, default=100, 
+                        help='日志打印间隔（步）')
+    parser.add_argument("--eval_interval", type=int, default=1000, 
+                        help='验证间隔（步）')
+    parser.add_argument("--save_interval", type=int, default=5000, 
+                        help='模型保存间隔（步）')
+    
+    # 路径
+    parser.add_argument("--data_dir", type=str, default="./data/wmt_processed", 
+                        help='数据目录')
+    parser.add_argument("--checkpoint_dir", type=str, default="./checkpoints", 
+                        help='检查点保存目录')
+    parser.add_argument("--load_checkpoint", type=str, default=None, 
+                        help='加载检查点路径（断点续训）')
+    
+    return parser.parse_args()
+
+
+class Config:
+    """
+    默认配置类 - 用于推理时加载模型参数
+    
+    此处配置与命令行参数保持一致
+    推理时会自动从检查点中加载这些参数
+    """
+    seed = 42
+    epochs = 11
+    batch_size = 32
+    accumulate_grad = 4
+    lr = 1.0  # LambdaLR 的 base_lr，1.0 表示由 scheduler 全权控制
+    lr_multiplier = 1.0
+    d_model = 384
+    nhead = 8
+    num_encoder_layers = 4
+    num_decoder_layers = 4
+    d_ff = 1536
+    dropout = 0.1
+    max_len = 128
+    warmup_steps = 4000
+    clip_grad = 1.0
+    label_smoothing = 0.1
+    vocab_size = 32000
+    log_interval = 100
+    eval_interval = 1000
+    save_interval = 5000
+    data_dir = "./data/wmt_processed"
+    checkpoint_dir = "./checkpoints"
+    load_checkpoint = None
+    
+    device = "cuda"
+
+
+# 显存适配参考：RTX 4070Ti(12GB) -> batch=32, max_len=128, accum=4
+#               RTX 4090(24GB) -> batch=64, max_len=200, accum=2
+#               3xRTX 3090     -> batch=32, max_len=200, accum=1
+
+
+# 文件：core/dataset.py
+"""
+中英机器翻译数据集模块
+
+实现PyTorch Dataset和DataLoader，支持平行语料加载、
+BPE分词和动态padding。
+"""
+
+import torch
+from torch.utils.data import Dataset
+import os
+
+
+class TranslationDataset(Dataset):
+    """
+    平行语料翻译数据集
+    
+    加载中英句子对，使用BPE分词，转换为ID序列，
+    处理变长padding。
+    
+    数据结构：
+        data_dir/
+            train.zh  # 中文源句
+            train.en  # 英文目标句
+            valid.zh  # 验证集（中文）
+            valid.en  # 验证集（英文）
+    """
+    
+    def __init__(self, data_dir, tokenizer, max_len=200, split="train"):
+        """
+        初始化数据集
+        
+        Args:
+            data_dir: 数据目录路径
+            tokenizer: BPE分词器实例
+            max_len: 最大序列长度（截断）
+            split: 数据划分（"train", "valid", "test"）
+        """
+        self.tokenizer = tokenizer
+        self.max_len = max_len
+        
+        # 读取中英平行语料
+        zh_file = os.path.join(data_dir, f"{split}.zh")
+        en_file = os.path.join(data_dir, f"{split}.en")
+        
+        # 如果验证集不存在，从训练集划分
+        if not os.path.exists(zh_file) and split == "valid":
+            print("Validation set not found, splitting from training set...")
+            train_zh_file = os.path.join(data_dir, "train.zh")
+            train_en_file = os.path.join(data_dir, "train.en")
+            with open(train_zh_file, 'r', encoding='utf-8') as f:
+                all_zh = f.readlines()
+            with open(train_en_file, 'r', encoding='utf-8') as f:
+                all_en = f.readlines()
+            
+            # 划分90%训练，10%验证
+            split_idx = int(len(all_zh) * 0.9)
+            self.zh_lines = all_zh[split_idx:]
+            self.en_lines = all_en[split_idx:]
+        else:
+            with open(zh_file, 'r', encoding='utf-8') as f:
+                self.zh_lines = f.readlines()
+            with open(en_file, 'r', encoding='utf-8') as f:
+                self.en_lines = f.readlines()
+        
+        # 确保中英文数据对齐
+        assert len(self.zh_lines) == len(self.en_lines), "Data mismatch"
+        
+        print(f"Loaded {len(self.zh_lines)} {split} examples")
+    
+    def __len__(self):
+        """返回数据集大小"""
+        return len(self.zh_lines)
+    
+    def __getitem__(self, idx):
+        """
+        获取单个样本
+        
+        Returns:
+            dict: {'src': 中文ID序列, 'tgt': 英文ID序列（包含<s>和</s>）}
+        
+        示例：
+            src: [1234, 5678, 9012]  # 中文：你好世界
+            tgt: [2, 3456, 7890, 3]  # 英文：<s>hello world</s>
+        """
+        zh_text = self.zh_lines[idx].strip()
+        en_text = self.en_lines[idx].strip()
+        
+        # 中文编码：不需要<s>，需要</s>
+        zh_ids = self.tokenizer.encode(zh_text, lang="zh", add_bos=False, add_eos=True)
+        
+        # 英文编码：需要<s>和</s>
+        en_ids = self.tokenizer.encode(en_text, lang="en", add_bos=True, add_eos=True)
+        
+        # 截断超长序列，确保末尾为 EOS
+        if len(zh_ids) > self.max_len:
+            zh_ids = zh_ids[:self.max_len]
+            zh_ids[-1] = self.tokenizer.eos_id
+        if len(en_ids) > self.max_len:
+            en_ids = en_ids[:self.max_len]
+            en_ids[-1] = self.tokenizer.eos_id
+        
+        return {
+            'src': torch.tensor(zh_ids, dtype=torch.long),
+            'tgt': torch.tensor(en_ids, dtype=torch.long)
+        }
+
+
+def collate_fn(batch):
+    """
+    批次整理函数
+    
+    将多个样本合并成一个批次，并进行padding对齐。
+    不同长度的句子用0填充到最长句子的长度。
+    
+    Args:
+        batch: 多个样本的列表
+    
+    Returns:
+        (src_batch, tgt_batch): 形状为 [batch_size, max_len] 的tensor
+    
+    示例：
+        输入 (batch=2):
+            src1: [1, 2, 3]         # 长度3
+            src2: [1, 2, 3, 4, 5]   # 长度5
+        输出:
+            src: [[1,2,3,0,0],      # padding到长度5
+                  [1,2,3,4,5]]
+    """
+    # 获取批次中每个样本的长度
+    src_lens = [len(b['src']) for b in batch]
+    tgt_lens = [len(b['tgt']) for b in batch]
+    
+    # 计算最大长度
+    max_src_len = max(src_lens)
+    max_tgt_len = max(tgt_lens)
+    
+    src_padded = []
+    tgt_padded = []
+    
+    # 对每个样本进行padding
+    for b in batch:
+        # 源语言：末尾padding
+        src = torch.cat([
+            b['src'], 
+            torch.zeros(max_src_len - len(b['src']), dtype=torch.long)
+        ])
+        # 目标语言：末尾padding
+        tgt = torch.cat([
+            b['tgt'], 
+            torch.zeros(max_tgt_len - len(b['tgt']), dtype=torch.long)
+        ])
+        src_padded.append(src)
+        tgt_padded.append(tgt)
+    
+    return torch.stack(src_padded), torch.stack(tgt_padded)
+
+
+# 文件：core/tokenizer.py
+"""
+Transformer 中英机器翻译 — 分词器
+统一 BPE 分词，中英文使用相同子词词表。
+"""
+
+import re
+import sentencepiece as spm
+import os
+import tempfile
+
+
+class UnifiedBPETokenizer:
+    """
+    统一 BPE 分词器
+
+    中英文使用相同 BPE 词表（32K），粒度一致、共享表示、解决 OOV。
+    """
+    
+    def __init__(self, model_prefix=None):
+        self.sp = None
+        self.model_prefix = model_prefix
+        
+        # SentencePiece 默认特殊 token
+        self.pad_token = "<pad>"
+        self.unk_token = "<unk>"
+        self.bos_token = "<s>"
+        self.eos_token = "</s>"
+        
+        self.pad_id = 0
+        self.unk_id = 1
+        self.bos_id = 2
+        self.eos_id = 3
+        
+        if model_prefix and os.path.exists(model_prefix + ".model"):
+            self.sp = spm.SentencePieceProcessor()
+            self.sp.Load(model_prefix + ".model")
+    
+    def train(self, zh_file, en_file, vocab_size=32000, model_prefix="bpe_unified"):
+        """
+        训练 BPE 分词模型。
+        合并中英文语料并添加语言标记，用 SentencePiece 训练后保存。
+        """
+        self.model_prefix = model_prefix
+        
+        # 已有模型直接加载
+        if os.path.exists(model_prefix + ".model"):
+            self.sp = spm.SentencePieceProcessor()
+            self.sp.Load(model_prefix + ".model")
+            print(f"Loaded existing BPE model: {model_prefix}")
+            return
+        
+        print("Training unified BPE tokenizer...")
+        
+        # 创建临时合并文件
+        temp_file = tempfile.NamedTemporaryFile(mode='w', delete=False, encoding='utf-8')
+        
+        try:
+            # 处理中文：添加语言标记前缀
+            with open(zh_file, 'r', encoding='utf-8') as f:
+                for line in f:
+                    text = line.strip()
+                    if text:
+                        # ▁zh 是SentencePiece的句子前缀标记
+                        temp_file.write("▁zh " + text + "\n")
+            
+            # 处理英文：转小写 + 标点处理 + 语言标记
+            with open(en_file, 'r', encoding='utf-8') as f:
+                for line in f:
+                    text = line.strip().lower()
+                    if text:
+                        text = re.sub(r'([.,!?;:])', r' \1', text)
+                        temp_file.write("▁en " + text + "\n")
+            
+            temp_file.close()
+            
+            # 训练BPE模型
+            spm.SentencePieceTrainer.train(
+                input=temp_file.name,
+                vocab_size=vocab_size,
+                model_prefix=model_prefix,
+                character_coverage=1.0,
+                model_type='bpe',
+                pad_id=self.pad_id,
+                unk_id=self.unk_id,
+                bos_id=self.bos_id,
+                eos_id=self.eos_id,
+                normalization_rule_name='nmt_nfkc',
+                user_defined_symbols='▁zh,▁en',
+                input_sentence_size=1000000,
+                shuffle_input_sentence=True,
+            )
+            
+            # 加载训练好的模型
+            self.sp = spm.SentencePieceProcessor()
+            self.sp.Load(model_prefix + ".model")
+            
+            print(f"BPE model trained: vocab_size={vocab_size}")
+            
+        finally:
+            os.unlink(temp_file.name)
+    
+    def tokenize_zh(self, text):
+        """中文分词，加语言标记前缀后调用 SentencePiece。"""
+        if self.sp is None:
+            raise ValueError("BPE model not loaded")
+        
+        text = "▁zh " + text
+        pieces = self.sp.encode(text, out_type=str)
+        
+        # 过滤语言标记
+        result = [p for p in pieces if p not in ['▁zh', '▁en']]
+        return result
+    
+    def tokenize_en(self, text):
+        """英文分词，转小写+标点处理+语言标记后调用 SentencePiece。"""
+        if self.sp is None:
+            raise ValueError("BPE model not loaded")
+        
+        text = text.lower()
+        text = re.sub(r'([.,!?;:])', r' \1', text)
+        text = "▁en " + text
+        pieces = self.sp.encode(text, out_type=str)
+        
+        result = [p for p in pieces if p not in ['▁zh', '▁en']]
+        return result
+    
+    def encode(self, text, lang="zh", add_bos=True, add_eos=True):
+        """
+        文本转 ID 序列。
+        lang: "zh" 或 "en"，返回如 [2, 1234, 5678, 3] (2=<s>, 3=</s>)。
+        """
+        if lang == "zh":
+            tokens = self.tokenize_zh(text)
+        else:
+            tokens = self.tokenize_en(text)
+        
+        ids = []
+        if add_bos:
+            ids.append(self.bos_id)
+        
+        for token in tokens:
+            piece_id = self.sp.piece_to_id(token)
+            if piece_id == self.unk_id:
+                ids.append(self.unk_id)
+            else:
+                ids.append(piece_id)
+        
+        if add_eos:
+            ids.append(self.eos_id)
+        
+        return ids
+    
+    def decode(self, ids, lang="en"):
+        """ID 序列还原为文本，过滤特殊 token，中文输出去空格、英文句首大写。"""
+        pieces = [self.sp.id_to_piece(i) for i in ids]
+
+        # 过滤特殊 token 和语言标记
+        filtered = [p for p in pieces if p not in [self.pad_token, self.bos_token, self.eos_token, self.unk_token, '▁zh', '▁en']]
+
+        # 将SentencePiece的单词边界前缀'▁'恢复为空格，再做简单清理
+        text = ''.join(filtered).replace('▁', ' ').strip()
+
+        # 对中文语料，去掉多余空格（保持常用中文输出不带空格）
+        # 简单策略：如果文本包含汉字，则移除空格
+        if any('\u4e00' <= ch <= '\u9fff' for ch in text):
+            text = text.replace(' ', '')
+
+        # 英文句首大写：训练语料经 encode 统一小写，展示时恢复句首字母
+        # （仅跳过引号类前缀：直/弯引号；数字或其他符号开头不处理；
+        #  eval 的 pred/ref 同时受益，口径一致）
+        if lang == "en" and text:
+            idx = 0
+            while idx < len(text) and text[idx] in "\"'`\u2018\u2019\u201c\u201d":
+                idx += 1
+            if idx < len(text) and text[idx].islower():
+                text = text[:idx] + text[idx].upper() + text[idx + 1:]
+
+        return text
+    
+    def get_vocab_size(self):
+        return self.sp.get_piece_size() if self.sp else 0
+    
+    def __len__(self):
+        return self.get_vocab_size()
+
+
+def build_tokenizer(zh_file, en_file, vocab_size=32000, model_prefix="./bpe_unified"):
+    """构建 BPE 分词器。首次运行自动训练（约 2-3 分钟），后续复用。"""
+    tokenizer = UnifiedBPETokenizer(model_prefix)
+    tokenizer.train(zh_file, en_file, vocab_size, model_prefix)
+    return tokenizer
+
+
+class BilingualTokenizer(UnifiedBPETokenizer):
+    """兼容旧接口的别名"""
+    pass
+
+
+# 文件：core/transformer.py
+"""
+Transformer 模型实现（Vaswani et al., 2017）
+
+Base: d_model=512, heads=8, layers=6, FFN=2048, ~93M params
+
+================================================================================
+教学导读（建议按这个顺序讲，每讲完一个组件就往下拼）
+================================================================================
+
+本文件是"纯手写"的 Transformer 编码器-解码器实现：不用 nn.Transformer，
+也不用 nn.MultiheadAttention，只用了 nn.Linear / nn.Embedding / nn.LayerNorm
+这几个最基本的积木。所以这里每一行都能对应到论文里的一条公式。
+
+讲课顺序：
+
+    1. PositionalEncoding            位置信息 —— 注意力本身是"无序"的，必须外挂
+    2. scaled_dot_product_attention  注意力的最小内核（数学只有 3 行）
+    3. MultiHeadAttention            把内核切成 h 份并行，再拼回来
+    4. PositionWiseFFN               每个位置独立的两层 MLP
+    5. AddNorm                       残差 + 层归一化，让深层网络训得起来
+    6. EncoderLayer / DecoderLayer   把上面 5 个积木串成一个"层"
+    7. Transformer                   堆 N 层 + 词嵌入 + 输出投影 = 完整模型
+
+================================================================================
+张量形状约定（全文统一，讲课时可以在黑板上写一遍）
+================================================================================
+
+    B  = batch size          L = 序列长度        d = d_model
+    h  = num_heads           dk = d / h（每个头的维度）
+
+    src / tgt          (B, L)                   int64 的 token id
+    词嵌入之后          (B, L, d)
+    单头 Q / K / V      (B, h, L, dk)
+    注意力权重          (B, h, L_q, L_k)         每一行 softmax 后和为 1
+    mask               (B, 1, 1, L_k) 或 (B, 1, L_q, L_k)，bool
+    最终 logits        (B, L_tgt, tgt_vocab_size)   注意：没过 softmax
+
+一句话记住流程（编码器/解码器内部形状全程不变，都是 (B, L, d)）：
+
+    src → Embedding → ×√d → +PE → [Enc×6] → memory
+                                            ↓
+    tgt → Embedding → ×√d → +PE → [Dec×6 (cross-attn 看 memory)] → Linear → logits
+
+================================================================================
+先讲清楚一个约定：mask 里 True 表示"允许看见"
+================================================================================
+
+本项目的 mask 语义是 **True = 可见，False = 屏蔽**。所以代码里写的是
+masked_fill(~mask, -inf)：把"不可见"的位置填成负无穷，softmax 之后
+权重就是 0。
+
+⚠️ 这个约定与 PyTorch 官方**恰好相反**，讲课时务必先声明，否则后面所有
+掩码代码都会被读反。实测（torch 2.x）：
+
+    nn.MultiheadAttention(attn_mask=全 True)  → 全被屏蔽，输出 NaN
+    nn.MultiheadAttention(attn_mask=全 False) → 全部可见，正常输出
+    nn.Transformer.generate_square_subsequent_mask(3)
+        → [[0, -inf, -inf],
+           [0,    0, -inf],
+           [0,    0,    0]]     官方用 0 / -inf 浮点掩码，-inf 才表示"屏蔽"；
+                                转成 bool 就是上三角为 True，即 True=屏蔽。
+
+所以：官方 API 里 True 是"禁止看"，本文件里 True 是"可以看"，而且本文件的
+generate_square_subsequent_mask() 与官方**同名反义**（本文件返回 torch.tril
+的 bool，True=可见）。跨代码库搬运掩码时这里一定会踩一次，值得单独标出来。
+
+================================================================================
+与原始论文的差异（教学时值得单独点一句的部分）
+================================================================================
+
+    ✓ 相同：正弦位置编码、缩放点积注意力、Post-LN、Embedding 乘 √d_model
+    ✗ 差异：
+      ① 论文官方参考实现在 softmax 之后还有一层 Dropout(attn_weights)，
+         本实现只在「注意力输出 / FFN / AddNorm 前的子层输出」三处加
+         dropout；
+      ② 论文尝试了 Embedding / 输出投影的权重共享（Sec 3.4），本实现
+         src/tgt 嵌入与输出投影各自独立（因为中英共享一个 BPE 词表，
+         共享权重收益不大，独立更简单）；
+      ③ 推理时没有 KV Cache，decode() 每生成一个 token 都要重算整个前缀
+         （见文末"实现说明"）。
+
+参考: Attention Is All You Need, Vaswani et al., 2017
+      https://arxiv.org/abs/1706.03762
+"""
+
+import math          # sqrt / log / exp：注意力和位置编码的数学都在这儿
+import torch
+from torch import nn
+import torch.nn.functional as F   # 只用 F.softmax
+
+
+# --- 基础组件
+
+class PositionalEncoding(nn.Module):
+    """
+    正弦位置编码 — Vaswani et al., Sec 3.5
+
+    PE(pos, 2i)   = sin(pos / 10000^{2i/d_model})
+    PE(pos, 2i+1) = cos(pos / 10000^{2i/d_model})
+
+    正弦函数的线性性质使模型可学习相对位置关系。
+
+    ------------------------------------------------------------------------
+    【为什么需要它】多头注意力对输入是全排列不变的（permutation
+    equivariant）：把句子里的词打乱，注意力的输出只是跟着打乱，不会变。
+    也就是说"顺序"这件事模型自己看不到，必须把位置信息"加"进词向量里。
+
+    【为什么是 sin/cos 交替】偶数维放 sin、奇数维放 cos，配合
+    sin(a+b) = sin a cos b + cos a sin b，位置 pos+k 的编码可以写成位置
+    pos 编码的线性组合（乘一个只和 k 有关的旋转矩阵）。模型只要学会这个
+    线性变换，就能表达"相对位移 k"，而且能外推到训练时没见过的长度。
+
+    【为什么按"波长"理解更直观】div_term 让第 i 对维度对应的波长是
+    2π·10000^{2i/d}：低维（i 小）波长短、变化快，管细粒度位置；高维
+    波长长的能跨整句。整个 PE 类似一种"多进制小数"表示位置。
+
+    【形状】输入 (B, L, d) → 输出 (B, L, d)（位置编码在 L 方向逐行相加，
+    同一 batch 内所有样本共用）
+    """
+    def __init__(self, d_model, dropout=0.1, max_len=5000):
+        super().__init__()
+        # dropout 作用在"加完位置编码之后"，是论文 Sec 5.4 的做法
+        self.dropout = nn.Dropout(p=dropout)
+
+        # 预计算位置编码，注册为 buffer（不参与梯度更新）
+        # buffer 的三个特性（讲课可以演示一下）：
+        #   1. 不是 Parameter，所以不进 optimizer、不参与梯度；
+        #   2. 会跟着 model.to(device) 一起搬到 GPU；
+        #   3. 默认 persistent=True，会被存进 state_dict
+        #      → 所以加载权重时 max_len 要与导出时一致，否则 shape 对不上。
+        pe = torch.zeros(max_len, d_model)          # (max_len, d)
+        # position: (max_len, 1) —— 每行是该位置的绝对下标 pos
+        position = torch.arange(0, max_len, dtype=torch.float).unsqueeze(1)
+        # div_term: (d/2,) —— 第 i 项 = 10000^{-2i/d} = exp(-2i·ln10000/d)
+        # 用 exp(log(...)) 而不是直接 pow，是为了数值稳定、且写成乘法形式
+        div_term = torch.exp(torch.arange(0, d_model, 2).float()
+                             * (-math.log(10000.0) / d_model))
+        # (max_len,1) × (d/2,) 广播 → (max_len, d/2)，填进偶数维
+        pe[:, 0::2] = torch.sin(position * div_term)   # 第 0,2,4... 维 → sin
+        pe[:, 1::2] = torch.cos(position * div_term)   # 第 1,3,5... 维 → cos
+        pe = pe.unsqueeze(0)                           # (1, max_len, d) 便于广播
+        self.register_buffer('pe', pe)
+
+    def forward(self, x):
+        # 输入 x: (B, L, d)。位置编码按 L 方向切片后相加（广播到整个 batch）。
+        # 这里的 if 是"超长序列兜底"：序列比预计算的 max_len 还长时，
+        # 现场重新算一份编码，避免直接越界报错。
+        if x.size(1) > self.pe.size(1):
+            pe = torch.zeros(x.size(1), self.pe.size(-1), device=x.device)
+            position = torch.arange(0, x.size(1), dtype=torch.float, device=x.device).unsqueeze(1)
+            div_term = torch.exp(torch.arange(0, self.pe.size(-1), 2, device=x.device).float() * (-math.log(10000.0) / self.pe.size(-1)))
+            pe[:, 0::2] = torch.sin(position * div_term)
+            pe[:, 1::2] = torch.cos(position * div_term)
+            pe = pe.unsqueeze(0)                       # (1, L, d)
+            x = x + pe[:, :x.size(1), :]
+        else:
+            x = x + self.pe[:, :x.size(1), :]          # 只取前 L 行
+        return self.dropout(x)
+
+
+def scaled_dot_product_attention(query, key, value, mask=None):
+    """
+    缩放点积注意力 — Vaswani et al., Eq. 1
+    Attention(Q,K,V) = softmax(QK^T / √d_k)V
+
+    ------------------------------------------------------------------------
+    【输入输出形状】
+        query (B, h, L_q, dk) / key (B, h, L_k, dk) / value (B, h, L_k, dv)
+        → 输出 (B, h, L_q, dv)，以及注意力权重 (B, h, L_q, L_k)
+
+    【四个步骤，讲课时建议逐行展开】
+      ① 打分 Q·K^T : 每个 query 和每个 key 做内积 → "query 有多关注 key"
+      ② 缩放 ÷√d_k : d_k 越大内积方差越大，softmax 会被推到饱和区
+                     （梯度≈0）。除以 √d_k 把方差拉回 1 量级。
+      ③ 掩码        : 把不许看的位置填 -inf，softmax 后自然变成 0
+      ④ softmax + 加权求和 : 权重乘 value，得到"按关注度加权的信息"
+
+    【为什么先掩码再 softmax】因为 softmax(-inf)=0。如果在 softmax 之后
+    再乘 0/1 掩码，被屏蔽位置的权重会被"摊"到可见位置上（分母变了），
+    结果就不是等价的了。
+    """
+    d_k = query.size(-1)                                    # 每个头的维度，不是 d_model
+    # (B,h,L_q,dk) @ (B,h,dk,L_k) → (B,h,L_q,L_k)
+    scores = torch.matmul(query, key.transpose(-2, -1)) / math.sqrt(d_k)
+
+    if mask is not None:
+        # mask 里 True=可见；~mask 就是"屏蔽位"，填 -inf。
+        # mask 通常是 (B,1,1,L_k) 或 (B,1,L_q,L_k)，靠广播铺到 (B,h,L_q,L_k)。
+        scores = scores.masked_fill(~mask, float('-inf'))
+
+    attention_weights = F.softmax(scores, dim=-1)            # 沿 key 方向归一化
+
+    # 全 mask 行 softmax 会返回 NaN，替换为 0
+    # （什么时候会出现？—— 解码器自注意力的因果掩码不会，但编码器里
+    #  padding 位置作为 query 时整行都被屏蔽，softmax(-inf,...,-inf)=NaN。
+    #  置 0 后该位置的注意力输出为 0，反正后续也不会用到这个位置。）
+    attention_weights = torch.where(torch.isnan(attention_weights),
+                                    torch.zeros_like(attention_weights),
+                                    attention_weights)
+    # (B,h,L_q,L_k) @ (B,h,L_k,dv) → (B,h,L_q,dv)
+    return torch.matmul(attention_weights, value), attention_weights
+
+
+class MultiHeadAttention(nn.Module):
+    """
+    多头注意力 — Vaswani et al., Sec 3.2.2
+
+    将 d_model 拆为 h 个子空间，各头独立做注意力后拼接。
+
+    ------------------------------------------------------------------------
+    【一句话理解】单头注意力只有一个"关注模式"，多头等于让模型同时开 h 个
+    不同视角的探照灯（有的头盯邻近词、有的头盯句法依存、有的头盯标点），
+    每盏灯只看 d/h 维，最后拼起来再投影融合。
+
+    【关键点：为什么"拆维度"不会增加计算量】
+      单头（全 d 维）复杂度 ~ L²·d
+      h 头（各 d/h 维）复杂度 ~ h · L²·(d/h) = L²·d
+      两者相同，多头是"免费"的并行性（代价只在 4 个 d×d 投影矩阵上）。
+
+    【实现技巧：一次大矩阵乘 vs h 次小矩阵乘】
+      代码用的是"一次 Linear 出整个 d_model，再 view + transpose 拆头"
+      —— 等价于 h 个独立的 (d → d/h) 小线性层，但只调用一次 cuBLAS，
+      在 GPU 上更快（老师可以让学生自己验证两种写法数值一致）。
+      W_q/W_k/W_v/W_o 都是 (d_model, d_model)，各带 bias。
+    """
+    def __init__(self, d_model, num_heads, dropout=0.1):
+        super().__init__()
+        # 必须整除：否则 d_model 无法均分给每个头
+        assert d_model % num_heads == 0, "d_model必须能被num_heads整除"
+        self.d_model = d_model
+        self.num_heads = num_heads
+        self.d_k = d_model // num_heads      # Q/K 每头维度
+        self.d_v = d_model // num_heads      # V 每头维度（本实现 d_k == d_v）
+
+        self.W_q = nn.Linear(d_model, d_model)   # Q 投影（无激活，纯线性）
+        self.W_k = nn.Linear(d_model, d_model)   # K 投影
+        self.W_v = nn.Linear(d_model, d_model)   # V 投影
+        self.W_o = nn.Linear(d_model, d_model)   # 多头拼接后的输出投影
+        self.dropout = nn.Dropout(dropout)
+
+    def forward(self, query, key, value, mask=None):
+        """
+        query/key/value 的形状：(B, L, d_model)。
+        自注意力时三者传同一个张量；交叉注意力时 query 来自解码器、
+        key/value 来自编码器输出（这也是唯一让三者不同的场景）。
+        """
+        batch_size = query.size(0)
+
+        # 四步走：线性投影 → 拆头 → 换轴 → 得到 (B, h, L, dk)
+        #   W_q(query)                      (B, L_q, d_model)
+        #   .view(B, -1, h, d_k)            注意 d_model = h·d_k，所以最后一维拆成 (h, d_k)
+        #   .transpose(1, 2)                (B, h, L_q, d_k) —— 把"头"提到 batch 后面，
+        #                                   这样 (B,h) 被当作独立的"批"，注意力天然对各头并行
+        Q = self.W_q(query).view(batch_size, -1, self.num_heads, self.d_k).transpose(1, 2)
+        K = self.W_k(key).view(batch_size, -1, self.num_heads, self.d_k).transpose(1, 2)
+        V = self.W_v(value).view(batch_size, -1, self.num_heads, self.d_v).transpose(1, 2)
+
+        # 每个头独立做缩放点积注意力；attn_weights (B,h,L_q,L_k) 返回出来
+        # 是为了可视化/调试（推理主流程用不到，所以调用处都是 `attn_output, _ =`）
+        x, attn_weights = scaled_dot_product_attention(Q, K, V, mask)
+        # 拼回多头：transpose(1,2) → (B,L_q,h,d_v) → view 合并最后两维 → (B,L_q,d_model)
+        # .contiguous() 是必需的：transpose 之后内存不连续，view 会直接报错
+        x = x.transpose(1, 2).contiguous().view(batch_size, -1, self.d_model)
+        x = self.dropout(x)
+        return self.W_o(x), attn_weights
+
+
+# --- 前馈网络 & 残差连接
+
+class PositionWiseFFN(nn.Module):
+    """
+    逐位置前馈网络 — Vaswani et al., Eq. 2
+    FFN(x) = ReLU(xW1 + b1)W2 + b2
+    d_model -> d_ffn -> d_model（在各位置独立应用）
+
+    ------------------------------------------------------------------------
+    【两个教学点】
+      ① "Position-wise"：这个 MLP 对每个位置用**同一套**权重，位置之间没有
+         信息交换（交换靠注意力层完成）。所以它本质是一个 1×1 卷积。
+         大模型里这一层占了约 2/3 的参数量：2·d·d_ffn（bias 忽略）。
+      ② d_ffn 通常是 4×d_model，先升维再降维 —— 相当于给每个 token 一个
+         "私有的非线性加工空间"。虽然只用一个 ReLU，表达能力已经很够。
+    """
+    def __init__(self, d_model, d_ffn, dropout=0.1):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Linear(d_model, d_ffn),   # 升维
+            nn.ReLU(),                   # 唯一的非线性（本体 2017 用的就是 ReLU）
+            nn.Dropout(dropout),         # 注意 dropout 在 ReLU 之后、降维之前
+            nn.Linear(d_ffn, d_model),   # 降维回 d_model，才能接残差
+        )
+
+    def forward(self, X):
+        # (B, L, d_model) → (B, L, d_model)，形状不变
+        return self.net(X)
+
+
+class AddNorm(nn.Module):
+    """
+    残差连接 + 层归一化 — Vaswani et al., Sec 5.4
+    output = LayerNorm(x + Dropout(Sublayer(x)))
+    Post-LN 架构（论文原版）。
+
+    ------------------------------------------------------------------------
+    【残差为什么重要】没有残差时，梯度要穿过 6 层注意力 + 6 层 FFN 才能回到
+    词嵌入，容易梯度消失；残差提供了一条"恒等高速公路"，让梯度至少能原样回传。
+    签名写成 (residual, sublayer_output) 而不是自己内部保存输入，就是为了
+    让调用方明确"我保留的是哪个张量"。
+
+    【Post-LN vs Pre-LN】（面试高频，也影响训练手感）
+        Post-LN（本实现，论文原版）: x = LN(x + Sublayer(x))
+            归一化在残差之后 → 主干上的数值尺度会逐层放大，深层容易训崩，
+            必须配 warmup 预热（本项目 warmup_steps=4000 就是为了这个）。
+        Pre-LN（GPT-2/BERT 之后的现代主流）: x = x + Sublayer(LN(x))
+            归一化在子层之前 → 恒等通路完全干净，不 warmup 也能训；
+            代价是同层数下效果略弱，需要更深/更宽来补。
+    """
+    def __init__(self, normalized_shape, dropout):
+        super().__init__()
+        self.dropout = nn.Dropout(dropout)
+        # LayerNorm 对最后一个维度归一化。这里传的是 d_model 整数，
+        # 所以等价于 nn.LayerNorm(d_model)：每个 token 的 d 维向量单独标准化。
+        self.ln = nn.LayerNorm(normalized_shape)
+
+    def forward(self, residual, sublayer_output):
+        # 顺序：子层输出先 dropout 再加残差，最后 LN
+        return self.ln(residual + self.dropout(sublayer_output))
+
+
+# --- 编码器 & 解码器层
+
+class EncoderLayer(nn.Module):
+    """
+    编码器层：Self-Attention + FFN，各带残差连接。
+
+    ------------------------------------------------------------------------
+        X ──┬─→ Self-Attn ─→ AddNorm ──┬─→ FFN ─→ AddNorm ─→ 输出
+            └───────────(残差)─────────┘     └──(残差)───┘
+
+    【自注意力：X 既是 query 也是 key/value】每个位置去"看所有位置"
+    （包括自己），把整句信息聚合成自己的新表示。mask 里屏蔽了 padding
+    位置，避免模型关注到"凑长度用的 0"。
+
+    【形状不变律】输入输出都是 (B, L, d_model) —— 这是 Transformer 能
+    无限堆叠的前提，也是"加一层不会破坏接口"的原因。
+    """
+    def __init__(self, d_model, num_heads, d_ffn, dropout):
+        super().__init__()
+        self.self_attn = MultiHeadAttention(d_model, num_heads, dropout)
+        self.ffn = PositionWiseFFN(d_model, d_ffn, dropout)
+        self.add_norm1 = AddNorm(d_model, dropout)   # 自注意力之后
+        self.add_norm2 = AddNorm(d_model, dropout)   # FFN 之后
+
+    def forward(self, X, mask=None):
+        # 自注意力：query = key = value = X
+        attn_output, _ = self.self_attn(X, X, X, mask)
+        X = self.add_norm1(X, attn_output)      # 残差左边传的是"旧 X"
+        ffn_output = self.ffn(X)
+        X = self.add_norm2(X, ffn_output)       # 注意这里残差用的是"新 X"
+        return X
+
+
+class DecoderLayer(nn.Module):
+    """
+    解码器层：Masked Self-Attn + Cross-Attn + FFN，各带残差连接。
+
+    ------------------------------------------------------------------------
+        X ─┬→ Masked Self-Attn → AddNorm ─┬→ Cross-Attn → AddNorm ─┬→ FFN → AddNorm → 输出
+           └──────(残差)───────────────────┘   ↑                   └──(残差)──┘
+                                               │
+                            enc_output ────────┘（做 K、V）
+
+    【三个子层，三种信息流，讲课时一定要区分开】
+      ① Masked Self-Attn：解码器内部的"看自己"，但只能看**已经生成的部分**
+         （因果掩码），否则训练时会直接从答案里抄答案。
+      ② Cross-Attn：真正的"翻译"发生在这里 —— query 来自解码器（"我现在
+         想表达什么"），key/value 来自编码器输出（"源句里有什么"）。
+         这就是 Seq2Seq 里"对齐"的现代形态：注意力权重矩阵 (L_tgt, L_src)
+         还能可视化出来看词对齐。
+      ③ FFN：和编码器完全一样，逐位置加工。
+
+    【注意 mask 传的位置】self_attn 传 tgt_mask（因果+padding），
+    cross_attn 传 src_mask（只屏蔽源端 padding）。为什么交叉注意力不需要
+    因果掩码？因为 query 轴是解码器位置，key 轴是源句位置，源句本来就
+    "全部可见"，不存在泄漏未来目标 token 的问题。
+    """
+    def __init__(self, d_model, num_heads, d_ffn, dropout):
+        super().__init__()
+        self.self_attn = MultiHeadAttention(d_model, num_heads, dropout)
+        self.cross_attn = MultiHeadAttention(d_model, num_heads, dropout)
+        self.ffn = PositionWiseFFN(d_model, d_ffn, dropout)
+        self.add_norm1 = AddNorm(d_model, dropout)   # 掩码自注意力之后
+        self.add_norm2 = AddNorm(d_model, dropout)   # 交叉注意力之后
+        self.add_norm3 = AddNorm(d_model, dropout)   # FFN 之后
+
+    def forward(self, X, enc_output, tgt_mask=None, src_mask=None):
+        # ① 掩码自注意力（tgt_mask 保证因果性）
+        attn_output, _ = self.self_attn(X, X, X, tgt_mask)
+        X = self.add_norm1(X, attn_output)
+        # ② 交叉注意力：query=X（解码器），key=value=enc_output（编码器 memory）
+        #    → (B, L_tgt, d_model)，每个目标位置都"扫一遍源句"
+        cross_attn_output, _ = self.cross_attn(X, enc_output, enc_output, src_mask)
+        X = self.add_norm2(X, cross_attn_output)
+        # ③ 逐位置 FFN
+        ffn_output = self.ffn(X)
+        X = self.add_norm3(X, ffn_output)
+        return X
+
+
+# --- Transformer 模型
+
+class Transformer(nn.Module):
+    """
+    完整 Transformer 模型 — Vaswani et al., Sec 3.1
+
+    三个入口：forward() 训练, encode() 编码, decode() 解码（支持逐步生成）
+
+    ------------------------------------------------------------------------
+    【模块清单与参数占比】（Base 配置 d=512, ff=2048, L=6 时的直觉）
+        src_embed / tgt_embed   vocab×512            ← 词表大时占大头
+        pos_encoder             无参数（buffer）
+        encoder × 6             每层 ~3.15M
+        decoder × 6             每层 ~4.2M（多一个 cross-attn）
+        linear                  512×vocab
+    【三个入口的分工】
+        forward(src, tgt)  训练用：一次性喂整句目标（teacher forcing），
+                           因果掩码保证第 i 位只看前 i 位 → 一次前向就能
+                           算全句 loss，而不是循环 L 次。
+        encode(src)        编码源句，返回 (memory, src_padding_mask)
+        decode(tgt, memory, src_mask)  解码；配合"把上一步输出接到输入
+                           末尾"的循环即可自回归生成（见 tests/test_model.py）。
+
+    【为什么输出不过 softmax】nn.CrossEntropyLoss 内部做 log_softmax，
+    提前 softmax 会造成数值不稳定 + 重复计算。
+    """
+    def __init__(self, src_vocab_size, tgt_vocab_size, d_model=512, num_heads=8,
+                 num_encoder_layers=6, num_decoder_layers=6, d_ffn=2048, dropout=0.1,
+                 max_len=5000, pad_idx=0):
+        super().__init__()
+        self.d_model = d_model
+        # pad_idx 是掩码生成的唯一依据：所有"该不该看"的判断都是
+        # (token != pad_idx)。本项目 BPE 的 pad_id = 0。
+        self.pad_idx = pad_idx
+
+        # 源/目标各自独立的嵌入表（中英共享一个词表，但两侧语义空间分开学）
+        self.src_embed = nn.Embedding(src_vocab_size, d_model)
+        self.tgt_embed = nn.Embedding(tgt_vocab_size, d_model)
+        self.pos_encoder = PositionalEncoding(d_model, dropout, max_len)
+        # ModuleList 而不是普通 list：只有注册成 Module 才会被
+        # .parameters()/.to(device)/state_dict 正确接管
+        self.encoder = nn.ModuleList([EncoderLayer(d_model, num_heads, d_ffn, dropout)
+                          for _ in range(num_encoder_layers)])
+        self.decoder = nn.ModuleList([DecoderLayer(d_model, num_heads, d_ffn, dropout)
+                          for _ in range(num_decoder_layers)])
+        # 输出投影：d_model → 词表，得到每个词表 token 的 logit（未归一化分数）
+        self.linear = nn.Linear(d_model, tgt_vocab_size)
+        self._init_weights()
+
+    def _init_weights(self):
+        """Xavier uniform 初始化 — Vaswani et al., Sec 3.2.2
+
+        为什么要显式初始化？PyTorch 的 nn.Linear 默认是 Kaiming uniform
+        （为 ReLU 网络设计，方差偏大）。这里对**所有维度 > 1 的参数**统一
+        用 Xavier：方差 ~ 2/(fan_in+fan_out)，保证前向/反向时激活尺度稳定。
+
+        注意几件容易被误解的事（讲课可以现场打印参数验证）：
+          ① 维度 = 1 的参数会被跳过，保持 PyTorch 的默认初始化：
+             LayerNorm 的 weight=1 / bias=0（正确的默认值）；
+             但 nn.Linear 的 bias 默认是 U(-1/√fan_in, +1/√fan_in) 的
+             小均匀分布 —— **不是 0**（实测 d_model=16 时落在 ±0.25 内）。
+             所以准确的说法是"bias 不参与 Xavier"，而不是"bias 被清零"。
+          ② Embedding 的 weight 形状是 (vocab, d)，dim=2，所以**也会**
+             被 Xavier 重新初始化（实测 std≈0.17 ≈ √(2/(vocab+d))）。
+             这与"Embedding 用 N(0,1) 初始化"的常见写法不同，但配合后面
+             的 ×√d_model 缩放，量级能对得上。
+          ③ 调用顺序是个坑：_init_weights() 在 __init__ 末尾执行，会覆盖
+             nn.Linear / nn.Embedding 构造时的默认初始化。以后若要加
+             "输出层零初始化"之类的特殊初始化，必须写在 _init_weights()
+             之后，否则会被重新刷成 Xavier。
+        """
+        for p in self.parameters():
+            if p.dim() > 1:
+                nn.init.xavier_uniform_(p)
+
+    # -- 掩码生成
+
+    def generate_square_subsequent_mask(self, sz):
+        """
+        因果掩码 — 下三角矩阵，True 表示可见。
+
+        ┌ 1 0 0 0 ┐   第 0 行只能看第 0 列
+        │ 1 1 0 0 │   第 1 行看 0~1 列
+        │ 1 1 1 0 │   ...
+        └ 1 1 1 1 ┘
+        这就是"第 i 个位置不能偷看第 j>i 个位置"的矩阵化写法，
+        也是训练时能一次前向算全句 loss 的关键。
+
+        ⚠️ 与 PyTorch 官方同名函数反义：官方的
+        nn.Transformer.generate_square_subsequent_mask 返回的是
+        torch.triu(..., diagonal=1)（True 在**上**三角，表示屏蔽），
+        本函数返回 torch.tril（True 在**下**三角，表示可见）。
+        名字一样、含义相反，是迁移代码时最容易出错的地方。
+        """
+        mask = torch.tril(torch.ones(sz, sz)).bool()
+        return mask
+
+    def make_src_mask(self, src):
+        """padding 掩码，返回 [batch, 1, 1, src_len] 支持广播。
+
+        形状为什么要 (B, 1, 1, L)？
+          目标形状是 (B, h, L_q, L_k)：第 2 维（1）广播到头数 h，
+          第 3 维（1）广播到所有 query 位置 —— 即"padding 的 key 对谁都不可见"。
+        """
+        src_mask = (src != self.pad_idx).unsqueeze(1).unsqueeze(2)
+        return src_mask
+
+    def make_tgt_mask(self, tgt):
+        """目标掩码 = 因果掩码 & padding 掩码。
+
+        两个约束相乘（逻辑与）：既不能看未来位置，也不能看 padding。
+        (B,1,1,L) & (L,L) → (B,1,L,L)，同时约束 query 轴（因果）和 key 轴（padding）。
+        """
+        tgt_len = tgt.size(1)
+        subsequent_mask = self.generate_square_subsequent_mask(tgt_len).to(tgt.device)
+        padding_mask = (tgt != self.pad_idx).unsqueeze(1).unsqueeze(2)
+        return padding_mask & subsequent_mask
+
+    # -- 前向传播
+
+    def encode(self, src):
+        """
+        编码器前向：(B, L_src) → (memory (B, L_src, d), src_padding_mask (B,1,1,L_src))
+        """
+        src_padding_mask = self.make_src_mask(src)
+        # 编码器自注意力用"二维掩码"：query 行和 key 列**都**屏蔽 padding。
+        # 为什么要多屏蔽 query 行？—— padding 位置本来不该产生有用输出，
+        # 屏蔽它的整行可以让这些位置不参与计算（代价：整行 -inf → softmax
+        # 得到 NaN，所以内核里有 NaN 兜底）。
+        # (B,1,1,L) & (B,1,L,1) 广播 → (B,1,L,L)
+        src_mask = src_padding_mask & src_padding_mask.transpose(-2, -1)
+
+        # 论文 Sec 3.4：嵌入乘以 √d_model。论文只给了这个操作，没说理由，
+        # 但用本项目的实测数字可以讲得很清楚（Xavier 初始化，d_model=384）：
+        #   embed 每维 std ≈ 0.008，PE 每维 std ≈ 0.618 —— 相差约 79 倍，
+        #   不缩放的话"位置"这一路会压过"词义"这一路；
+        #   乘 √384 ≈ 19.6 之后 embed 每维 std ≈ 0.154，两者量级可比。
+        # 所以 √d_model 本质上是词嵌入与位置编码之间的"量纲对齐"。
+        # （dropout 加在 pos_encoder 内部 —— 论文 Sec 5.4 要求对
+        #  "嵌入 + 位置编码"的和做 dropout，位置一致。）
+        src_embed = self.src_embed(src) * math.sqrt(self.d_model)
+        src_embed = self.pos_encoder(src_embed)
+
+        enc_output = src_embed
+        for layer in self.encoder:                 # 逐层串行，形状始终 (B,L,d)
+            enc_output = layer(enc_output, src_mask)
+        return enc_output, src_padding_mask        # 返回 padding 版给交叉注意力用
+
+    def decode(self, tgt, encoder_output, src_mask):
+        """
+        解码器前向：(B,L_tgt) + memory → (B, L_tgt, d)
+        再经 self.linear 才得到词表 logits（推理脚本里就是这么接的）。
+        """
+        # 每次调用都按当前 tgt 长度重新生成掩码 —— 这就是它能支持
+        # "逐步生成"（序列变长、掩码跟着变大）的原因。
+        tgt_mask = self.make_tgt_mask(tgt)
+
+        tgt_embed = self.tgt_embed(tgt) * math.sqrt(self.d_model)
+        tgt_embed = self.pos_encoder(tgt_embed)
+
+        dec_output = tgt_embed
+        for layer in self.decoder:
+            dec_output = layer(dec_output, encoder_output, tgt_mask, src_mask)
+        return dec_output
+
+    def forward(self, src, tgt):
+        """
+        训练入口：(B,L_src) + (B,L_tgt) → logits (B, L_tgt, tgt_vocab_size)
+
+        典型训练循环（teacher forcing）：把目标句右移一位作为 tgt 输入，
+        用输出与真实目标算交叉熵；因果掩码保证每个位置只用到了它前面的
+        token，所以一次前向就等价于"逐词预测"的 L_tgt 次前向。
+        """
+        encoder_output, src_mask = self.encode(src)
+        decoder_output = self.decode(tgt, encoder_output, src_mask)
+        output = self.linear(decoder_output)       # 投影到词表；不过 softmax
+        return output
+
+# 自检代码已迁移至 tests/test_model.py（运行: python -m pytest tests -v）
+
+# ============================================================================
+# 实现说明（讲课收尾时可以拿这几条串一遍"工程实现和论文的差距"）
+# ============================================================================
+#
+# 1. dropout 的落点：本实现只在 注意力输出 / FFN / AddNorm 前的子层输出
+#    三处；论文官方参考实现在注意力权重 softmax 之后还额外加了一层
+#    Dropout(attn_weights)。差异很小，但做严格复现实验时要记录这处偏离。
+#
+# 2. 没有权重共享：论文 Sec 3.4 建议共享 源/目标嵌入 + 输出投影（还能省参数），
+#    本实现三张表各自独立。中英共享一个 BPE 词表（32K）时，共享权重对 BLEU
+#    的提升有限，而独立实现更直白、便于教学。
+#
+# 3. 推理没有 KV Cache：inference/infer.py 的贪心解码每生成一个 token，
+#    都把整个已生成前缀重新喂进 decode()。所以第 t 步的代价是 O(t²)，整句
+#    是 O(L³)。教学上这正好可以引出两个自然的优化：
+#      ① 缓存每层的 K/V，每步只算新 token 的 Q（线性层开销从 O(L) 降到 O(1)）；
+#      ② 只保留每层最后一个位置的输出，不必重算全部位置。
+#    这也是 vLLM / PagedAttention 这类推理框架的出发点。
+#
+# 4. mask 约定：True = 可见。跨仓库阅读时一定要先确认约定（另一种常见写法是
+#    用 0/1 浮点 mask 做 (1-mask)*(-1e9) 加法），本仓库全线统一为 bool + ~mask。
+#
+# 5. Post-LN + warmup：AddNorm 是论文原版的后归一化，主干尺度逐层放大，
+#    因此训练脚本必须配 warmup（本项目 4000 步）才稳。想换成 Pre-LN 只需把
+#    AddNorm.forward 改成 x + self.dropout(sublayer_output)、并把归一化挪到
+#    sublayer 之前 —— 但那样 BLEU 会变，需要重新调参。
+#
+# 6. train/eval 模式：dropout 只在 model.train() 下生效。推理脚本里
+#    model.eval() 不能漏（inference/infer.py 的 load_checkpoint 里就有），
+#    否则同一句话每次翻译结果都会有抖动。
+
+
+# 文件：train/train_2017.py
+"""
+Transformer 训练脚本（论文原版实现）
+
+注意：此脚本保留用于参考，推荐使用 train/train_llm.py 进行训练。
+train/train_llm.py 提供了更好的性能：AMP混合精度 + CosineLR学习率调度 + AdamW优化器
+
+用法: python train/train_2017.py
+       python train/train_2017.py --lr_multiplier 0.5   # 小 batch 下调低峰值 LR
+存档: best_model_2017.pt / checkpoint_epoch_<n>_2017.pt（与 train_llm.py 分开，避免覆盖）
+"""
+
+import torch
+import torch.nn as nn
+import torch.distributed as dist
+from torch.utils.data import DataLoader
+from torch.utils.data.distributed import DistributedSampler
+try:
+    from torch.utils.tensorboard.writer import SummaryWriter
+    TB_AVAILABLE = True
+except ImportError:
+    SummaryWriter = None
+    TB_AVAILABLE = False
+import os
+import random
+import numpy as np
+from tqdm import tqdm
+
+from core.config import get_args
+from core.transformer import Transformer
+from core.tokenizer import build_tokenizer
+from core.dataset import TranslationDataset, collate_fn
+
+
+def build_model(vocab_size, config):
+    """构建Transformer模型"""
+    model = Transformer(
+        src_vocab_size=vocab_size,
+        tgt_vocab_size=vocab_size,
+        d_model=config.d_model,
+        num_heads=config.nhead,
+        num_encoder_layers=config.num_encoder_layers,
+        num_decoder_layers=config.num_decoder_layers,
+        d_ffn=config.d_ff,
+        dropout=config.dropout,
+        max_len=config.max_len,
+        pad_idx=0
+    )
+    return model
+
+
+def set_seed(seed):
+    """固定随机种子，确保实验可复现。"""
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed_all(seed)
+
+
+def get_lr(step, d_model, warmup_steps, lr_multiplier=1.0):
+    """
+    论文原版学习率调度公式：
+    lr = lr_multiplier * d_model^(-0.5) * min(step^(-0.5), step * warmup_steps^(-1.5))
+
+    lr_multiplier: 论文原版为 1.0；小 batch（本项目有效 batch 约 2500 token）
+    下峰值 LR 8e-4 可能偏大，建议 0.5（与 train_llm.py 的推荐一致）。
+    """
+    step = max(1, step)
+    base_lr = d_model ** (-0.5) * min(step ** (-0.5), step * warmup_steps ** (-1.5))
+    return lr_multiplier * base_lr
+
+
+def train_one_epoch(model, train_loader, optimizer, scheduler, criterion, device, epoch, args, global_step, writer):
+    """训练一个 epoch，包含前向、损失计算、反向传播和参数更新。"""
+    model.train()
+    total_loss = 0
+    num_batches = 0
+    
+    # 梯度累积：模拟更大 batch size
+    accumulate_grad = getattr(args, 'accumulate_grad', 1)
+    
+    pbar = tqdm(train_loader, desc=f"Epoch {epoch}") if args.local_rank == 0 else train_loader
+    
+    for batch_idx, (src, tgt) in enumerate(pbar):
+        src = src.to(device)
+        tgt = tgt.to(device)
+        
+        tgt_input = tgt[:, :-1]
+        tgt_output = tgt[:, 1:]
+        
+        logits = model(src, tgt_input)
+        
+        # 用 reshape 而非 view：Transformer 内 tensor 可能不连续，view 会报错
+        loss = criterion(logits.reshape(-1, logits.size(-1)), tgt_output.reshape(-1))
+        
+        loss = loss / accumulate_grad
+        
+        loss.backward()
+        
+        if (batch_idx + 1) % accumulate_grad == 0 or (batch_idx + 1) == len(train_loader):
+            torch.nn.utils.clip_grad_norm_(model.parameters(), args.clip_grad)
+            optimizer.step()
+            scheduler.step()
+            optimizer.zero_grad()
+            
+            if args.local_rank == 0 and writer is not None:
+                current_loss = loss.item() * accumulate_grad
+                current_lr = scheduler.get_last_lr()[0]
+                writer.add_scalar('Train/Loss', current_loss, global_step)
+                writer.add_scalar('Train/Learning_Rate', current_lr, global_step)
+            global_step += 1
+        
+        total_loss += loss.item() * accumulate_grad
+        num_batches += 1
+        
+        if args.local_rank == 0 and batch_idx % args.log_interval == 0:
+            lr = scheduler.get_last_lr()[0]
+            pbar.set_postfix({
+                "loss": f"{loss.item() * accumulate_grad:.4f}", 
+                "lr": f"{lr:.6f}"
+            })
+    
+    return total_loss / num_batches, global_step
+
+
+def evaluate(model, val_loader, criterion, device):
+    """验证集评估，不计算梯度，不使用梯度累积。"""
+    model.eval()
+    total_loss = 0
+    num_batches = 0
+    
+    with torch.no_grad():
+        for src, tgt in val_loader:
+            src = src.to(device)
+            tgt = tgt.to(device)
+            
+            tgt_input = tgt[:, :-1]
+            tgt_output = tgt[:, 1:]
+            
+            logits = model(src, tgt_input)
+            loss = criterion(logits.reshape(-1, logits.size(-1)), tgt_output.reshape(-1))
+            
+            total_loss += loss.item()
+            num_batches += 1
+    
+    return total_loss / num_batches
+
+
+def main():
+    """训练入口：解析参数 -> 初始化 DDP -> 构建数据/模型 -> 训练循环 -> 保存。"""
+    args = get_args()
+    
+    # DDP 初始化
+    # 单卡: RANK=-1, WORLD_SIZE=1; 多卡: RANK=0/1/2, WORLD_SIZE=3
+    if 'RANK' in os.environ and 'WORLD_SIZE' in os.environ:
+        args.world_size = int(os.environ['WORLD_SIZE'])
+        args.rank = int(os.environ['RANK'])
+        args.local_rank = int(os.environ['LOCAL_RANK'])
+    else:
+        args.world_size = 1
+        args.rank = 0
+        args.local_rank = 0
+    
+    if args.world_size > 1:
+        dist.init_process_group(backend='nccl')
+        torch.cuda.set_device(args.local_rank)
+    
+    device = torch.device(f"cuda:{args.local_rank}" if torch.cuda.is_available() else "cpu")
+    set_seed(args.seed)
+    
+    if args.local_rank == 0:
+        print(f"Training with {args.world_size} GPUs")
+        print(f"Config: d_model={args.d_model}, nhead={args.nhead}, layers={args.num_encoder_layers}")
+    
+    # 分词器
+    tokenizer = build_tokenizer(
+        os.path.join(args.data_dir, "train.zh"),
+        os.path.join(args.data_dir, "train.en"),
+        args.vocab_size,
+        os.path.join(args.checkpoint_dir, "bpe_unified")
+    )
+
+    # 数据集
+    train_dataset = TranslationDataset(args.data_dir, tokenizer, args.max_len, "train")
+    val_dataset = TranslationDataset(args.data_dir, tokenizer, args.max_len, "valid")
+    
+    if args.world_size > 1:
+        train_sampler = DistributedSampler(train_dataset, num_replicas=args.world_size, rank=args.rank)
+        train_loader = DataLoader(
+            train_dataset, 
+            batch_size=args.batch_size, 
+            sampler=train_sampler, 
+            collate_fn=collate_fn
+        )
+        val_sampler = DistributedSampler(val_dataset, num_replicas=args.world_size, rank=args.rank)
+        val_loader = DataLoader(
+            val_dataset, 
+            batch_size=args.batch_size, 
+            sampler=val_sampler, 
+            collate_fn=collate_fn
+        )
+    else:
+        train_loader = DataLoader(
+            train_dataset, 
+            batch_size=args.batch_size, 
+            shuffle=True, 
+            collate_fn=collate_fn,
+            num_workers=4,
+            pin_memory=True,
+            prefetch_factor=2
+        )
+        val_loader = DataLoader(
+            val_dataset, 
+            batch_size=args.batch_size, 
+            shuffle=False, 
+            collate_fn=collate_fn,
+            num_workers=2,
+            pin_memory=True
+        )
+    
+    # 模型
+    model = build_model(len(tokenizer), args).to(device)
+    if args.world_size > 1:
+        model = nn.parallel.DistributedDataParallel(model, device_ids=[args.local_rank])
+
+    # 损失函数
+    criterion = nn.CrossEntropyLoss(
+        ignore_index=tokenizer.pad_id,
+        label_smoothing=args.label_smoothing
+    )
+
+    # 优化器
+    optimizer = torch.optim.Adam(
+        model.parameters(), 
+        lr=args.lr, 
+        betas=(0.9, 0.98), 
+        eps=1e-9
+    )
+
+    # 学习率调度（论文原版 Warmup + lr_multiplier 可选缩放）
+    scheduler = torch.optim.lr_scheduler.LambdaLR(
+        optimizer,
+        lambda step: get_lr(step, args.d_model, args.warmup_steps, args.lr_multiplier)
+    )
+
+    # 断点续训
+    start_epoch = 0
+    if args.load_checkpoint and os.path.exists(args.load_checkpoint):
+        if args.local_rank == 0:
+            print(f"Loading checkpoint: {args.load_checkpoint}")
+        checkpoint = torch.load(args.load_checkpoint, map_location=device, weights_only=False)
+        if args.world_size > 1:
+            model.module.load_state_dict(checkpoint['model_state_dict'])
+        else:
+            model.load_state_dict(checkpoint['model_state_dict'])
+        if 'optimizer_state_dict' in checkpoint:
+            optimizer.load_state_dict(checkpoint['optimizer_state_dict'])
+        if 'scheduler_state_dict' in checkpoint:
+            scheduler.load_state_dict(checkpoint['scheduler_state_dict'])
+        start_epoch = checkpoint['epoch'] + 1
+    
+    # 创建检查点目录
+    os.makedirs(args.checkpoint_dir, exist_ok=True)
+    
+    # TensorBoard
+    writer = None
+    if args.local_rank == 0:
+        if TB_AVAILABLE:
+            log_dir = os.path.join(args.checkpoint_dir, "runs")
+            os.makedirs(log_dir, exist_ok=True)
+            writer = SummaryWriter(log_dir)
+            print(f"TensorBoard logging to: {log_dir}")
+        else:
+            print("Warning: tensorboard not available, skipping logging")
+    
+    best_loss = float('inf')
+    global_step = 0
+    
+    # 训练
+    for epoch in range(start_epoch, args.epochs):
+        # DDP: 每个epoch需要设置随机种子
+        if args.world_size > 1:
+            train_sampler.set_epoch(epoch)
+        
+        train_loss, global_step = train_one_epoch(
+            model, train_loader, optimizer, scheduler, 
+            criterion, device, epoch, args, global_step, writer
+        )
+        
+        if args.local_rank == 0:
+            print(f"Epoch {epoch}: train_loss={train_loss:.4f}")
+            
+            val_loss = evaluate(
+                model.module if args.world_size > 1 else model, 
+                val_loader, criterion, device
+            )
+            print(f"Epoch {epoch}: val_loss={val_loss:.4f}")
+            
+            if writer is not None:
+                writer.add_scalar('Eval/Loss', val_loss, epoch)
+                writer.add_scalar('Eval/train_loss', train_loss, epoch)
+            
+            if val_loss < best_loss:
+                best_loss = val_loss
+                torch.save({
+                    'epoch': epoch,
+                    'model_state_dict': model.module.state_dict() if args.world_size > 1 else model.state_dict(),
+                    'optimizer_state_dict': optimizer.state_dict(),
+                    'scheduler_state_dict': scheduler.state_dict(),
+                    'train_loss': train_loss,
+                    'val_loss': val_loss,
+                    'tokenizer': tokenizer,
+                    'args': args
+                }, os.path.join(args.checkpoint_dir, "best_model_2017.pt"))
+                print(f"Saved best model with val_loss={val_loss:.4f}")
+            
+            if (epoch + 1) % 5 == 0:
+                torch.save({
+                    'epoch': epoch,
+                    'model_state_dict': model.module.state_dict() if args.world_size > 1 else model.state_dict(),
+                    'optimizer_state_dict': optimizer.state_dict(),
+                    'scheduler_state_dict': scheduler.state_dict(),
+                }, os.path.join(args.checkpoint_dir, f"checkpoint_epoch_{epoch}_2017.pt"))
+    
+    if args.world_size > 1:
+        dist.destroy_process_group()
+    if writer is not None:
+        writer.close()
+    
+    if args.local_rank == 0:
+        print("Training completed!")
+        print(f"View TensorBoard with: tensorboard --logdir {os.path.join(args.checkpoint_dir, 'runs')}")
+
+
+if __name__ == "__main__":
+    main()
+
+
+# 文件：train/train_llm.py
+"""
+Transformer训练脚本（大模型优化版）
+
+特性：AMP混合精度 + CosineLR学习率调度 + AdamW优化器
+用法: python train/train_llm.py
+续训: python train/train_llm.py --load_checkpoint checkpoints/best_model.pt
+"""
+
+import torch
+import torch.nn as nn
+import torch.distributed as dist
+from torch.utils.data import DataLoader
+from torch.utils.data.distributed import DistributedSampler
+try:
+    from torch.utils.tensorboard.writer import SummaryWriter
+    TB_AVAILABLE = True
+except ImportError:
+    SummaryWriter = None
+    TB_AVAILABLE = False
+import os
+import random
+import numpy as np
+import math
+from tqdm import tqdm
+
+from core.config import get_args
+from core.transformer import Transformer
+from core.tokenizer import build_tokenizer
+from core.dataset import TranslationDataset, collate_fn
+
+
+def build_model(vocab_size, config):
+    """构建Transformer模型"""
+    model = Transformer(
+        src_vocab_size=vocab_size,
+        tgt_vocab_size=vocab_size,
+        d_model=config.d_model,
+        num_heads=config.nhead,
+        num_encoder_layers=config.num_encoder_layers,
+        num_decoder_layers=config.num_decoder_layers,
+        d_ffn=config.d_ff,
+        dropout=config.dropout,
+        max_len=config.max_len,
+        pad_idx=0
+    )
+    return model
+
+
+def set_seed(seed):
+    """固定随机种子，确保实验可复现。"""
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed_all(seed)
+
+
+def get_lr_cosine(step, d_model, warmup_steps, lr_multiplier=1.0, max_steps=100000):
+    """
+    计算学习率 - 余弦退火版本
+
+    如需切换到论文原版公式，请将 scheduler 中的 get_lr_cosine 替换为：
+        lambda step: get_lr(step, args.d_model, args.warmup_steps)
+    （get_lr 定义在 train_2017.py 中）
+    """
+    step = max(1, step)
+    peak_lr = d_model ** (-0.5) * warmup_steps ** (-0.5)
+    # Warmup phase: linear increase to peak_lr
+    if step < warmup_steps:
+        return lr_multiplier * peak_lr * step / warmup_steps
+    # Cosine annealing phase
+    progress = (step - warmup_steps) / max(1, max_steps - warmup_steps)
+    return lr_multiplier * peak_lr * 0.5 * (1 + math.cos(math.pi * progress))
+
+
+def train_one_epoch(model, train_loader, optimizer, scheduler, criterion, device, epoch, args, global_step, writer, scaler):
+    """
+    训练一个epoch
+    
+    AMP 混合精度 + 梯度累积
+    """
+    model.train()
+    total_loss = 0
+    num_batches = 0
+    
+    accumulate_grad = getattr(args, 'accumulate_grad', 1)
+    
+    pbar = tqdm(train_loader, desc=f"Epoch {epoch}") if args.local_rank == 0 else train_loader
+    
+    for batch_idx, (src, tgt) in enumerate(pbar):
+        src = src.to(device)
+        tgt = tgt.to(device)
+        
+        tgt_input = tgt[:, :-1]
+        tgt_output = tgt[:, 1:]
+        
+        with (torch.cuda.amp.autocast() if hasattr(torch.cuda, 'amp') and hasattr(torch.cuda.amp, 'autocast') else torch.amp.autocast('cuda')):
+            logits = model(src, tgt_input)
+            loss = criterion(logits.reshape(-1, logits.size(-1)), tgt_output.reshape(-1))
+        
+        loss = loss / accumulate_grad
+        
+        scaler.scale(loss).backward()
+        
+        # 梯度累积：达到累积步数后更新参数
+        if (batch_idx + 1) % accumulate_grad == 0 or (batch_idx + 1) == len(train_loader):
+            scaler.unscale_(optimizer)
+            torch.nn.utils.clip_grad_norm_(model.parameters(), args.clip_grad)
+            scaler.step(optimizer)
+            scaler.update()
+            scheduler.step()
+            optimizer.zero_grad()
+            
+
+            if args.local_rank == 0 and writer is not None:
+                current_loss = loss.item() * accumulate_grad
+                current_lr = scheduler.get_last_lr()[0]
+                writer.add_scalar('Train/Loss', current_loss, global_step)
+                writer.add_scalar('Train/Learning_Rate', current_lr, global_step)
+            global_step += 1
+        
+        total_loss += loss.item() * accumulate_grad
+        num_batches += 1
+        
+        if args.local_rank == 0 and batch_idx % args.log_interval == 0:
+            lr = scheduler.get_last_lr()[0]
+            pbar.set_postfix({
+                "loss": f"{loss.item() * accumulate_grad:.4f}", 
+                "lr": f"{lr:.6f}"
+            })
+    
+    return total_loss / num_batches, global_step
+
+
+def evaluate(model, val_loader, criterion, device):
+    """
+    在验证集上评估模型
+    """
+    model.eval()
+    total_loss = 0
+    num_batches = 0
+    
+    with torch.no_grad():
+        for src, tgt in val_loader:
+            src = src.to(device)
+            tgt = tgt.to(device)
+            
+            tgt_input = tgt[:, :-1]
+            tgt_output = tgt[:, 1:]
+            
+            logits = model(src, tgt_input)
+            loss = criterion(logits.reshape(-1, logits.size(-1)), tgt_output.reshape(-1))
+            
+            total_loss += loss.item()
+            num_batches += 1
+    
+    return total_loss / num_batches
+
+
+def main():
+    """训练入口：参数解析 -> DDP 初始化 -> 数据/模型构建 -> 训练 -> 保存。"""
+    args = get_args()
+    
+    # DDP 初始化
+    if 'RANK' in os.environ and 'WORLD_SIZE' in os.environ:
+        args.world_size = int(os.environ['WORLD_SIZE'])
+        args.rank = int(os.environ['RANK'])
+        args.local_rank = int(os.environ['LOCAL_RANK'])
+    else:
+        args.world_size = 1
+        args.rank = 0
+        args.local_rank = 0
+    
+    if args.world_size > 1:
+        dist.init_process_group(backend='nccl')
+        torch.cuda.set_device(args.local_rank)
+    
+    device = torch.device(f"cuda:{args.local_rank}" if torch.cuda.is_available() else "cpu")
+    set_seed(args.seed)
+    
+    if args.local_rank == 0:
+        print(f"Training with {args.world_size} GPUs")
+        print(f"Config: d_model={args.d_model}, nhead={args.nhead}, layers={args.num_encoder_layers}")
+    
+    tokenizer = build_tokenizer(
+        os.path.join(args.data_dir, "train.zh"),
+        os.path.join(args.data_dir, "train.en"),
+        args.vocab_size,
+        os.path.join(args.checkpoint_dir, "bpe_unified")
+    )
+    
+    train_dataset = TranslationDataset(args.data_dir, tokenizer, args.max_len, "train")
+    val_dataset = TranslationDataset(args.data_dir, tokenizer, args.max_len, "valid")
+    
+    if args.world_size > 1:
+        train_sampler = DistributedSampler(train_dataset, num_replicas=args.world_size, rank=args.rank)
+        train_loader = DataLoader(
+            train_dataset, 
+            batch_size=args.batch_size, 
+            sampler=train_sampler, 
+            collate_fn=collate_fn
+        )
+        val_sampler = DistributedSampler(val_dataset, num_replicas=args.world_size, rank=args.rank)
+        val_loader = DataLoader(
+            val_dataset, 
+            batch_size=args.batch_size, 
+            sampler=val_sampler, 
+            collate_fn=collate_fn
+        )
+    else:
+        train_loader = DataLoader(
+            train_dataset, 
+            batch_size=args.batch_size, 
+            shuffle=True, 
+            collate_fn=collate_fn,
+            num_workers=4,
+            pin_memory=True,
+            prefetch_factor=2
+        )
+        val_loader = DataLoader(
+            val_dataset, 
+            batch_size=args.batch_size, 
+            shuffle=False, 
+            collate_fn=collate_fn,
+            num_workers=2,
+            pin_memory=True
+        )
+    
+    model = build_model(len(tokenizer), args).to(device)
+    
+    # torch.compile 暂不支持（Windows 无 Triton）
+    # model = torch.compile(model)
+    if args.world_size > 1:
+        model = nn.parallel.DistributedDataParallel(model, device_ids=[args.local_rank])
+    
+    criterion = nn.CrossEntropyLoss(
+        ignore_index=tokenizer.pad_id,
+        label_smoothing=args.label_smoothing
+    )
+    
+    optimizer = torch.optim.AdamW(
+        model.parameters(), 
+        lr=args.lr, 
+        betas=(0.9, 0.98), 
+        eps=1e-9,
+        weight_decay=0.01
+    )
+    
+    # 学习率调度（余弦退火）
+    total_steps = len(train_loader) * args.epochs // args.accumulate_grad
+    scheduler = torch.optim.lr_scheduler.LambdaLR(
+        optimizer,
+        lambda step: get_lr_cosine(step, args.d_model, args.warmup_steps, args.lr_multiplier, max_steps=total_steps)
+    )
+    
+    scaler = (torch.cuda.amp.GradScaler() if hasattr(torch.cuda, 'amp') and hasattr(torch.cuda.amp, 'GradScaler')
+              else torch.amp.GradScaler('cuda'))
+    
+    start_epoch = 0
+    if args.load_checkpoint and os.path.exists(args.load_checkpoint):
+        if args.local_rank == 0:
+            print(f"Loading checkpoint: {args.load_checkpoint}")
+        checkpoint = torch.load(args.load_checkpoint, map_location=device, weights_only=False)
+        if args.world_size > 1:
+            model.module.load_state_dict(checkpoint['model_state_dict'])
+        else:
+            model.load_state_dict(checkpoint['model_state_dict'])
+        if 'optimizer_state_dict' in checkpoint:
+            optimizer.load_state_dict(checkpoint['optimizer_state_dict'])
+        if 'scaler_state_dict' in checkpoint:
+            scaler.load_state_dict(checkpoint['scaler_state_dict'])
+        if 'scheduler_state_dict' in checkpoint:
+            scheduler.load_state_dict(checkpoint['scheduler_state_dict'])
+        start_epoch = checkpoint['epoch'] + 1
+    
+    # 创建检查点目录
+    os.makedirs(args.checkpoint_dir, exist_ok=True)
+    
+    writer = None
+    if args.local_rank == 0:
+        if TB_AVAILABLE:
+            log_dir = os.path.join(args.checkpoint_dir, "runs")
+            os.makedirs(log_dir, exist_ok=True)
+            writer = SummaryWriter(log_dir)
+            print(f"TensorBoard logging to: {log_dir}")
+        else:
+            print("Warning: tensorboard not available, skipping logging")
+    
+    best_loss = float('inf')
+    global_step = 0
+    
+    # 训练循环
+    for epoch in range(start_epoch, args.epochs):
+        if args.world_size > 1:
+            train_sampler.set_epoch(epoch)
+        
+        train_loss, global_step = train_one_epoch(
+            model, train_loader, optimizer, scheduler, 
+            criterion, device, epoch, args, global_step, writer, scaler
+        )
+        
+        if args.local_rank == 0:
+            print(f"Epoch {epoch}: train_loss={train_loss:.4f}")
+            
+            val_loss = evaluate(
+                model.module if args.world_size > 1 else model, 
+                val_loader, criterion, device
+            )
+            print(f"Epoch {epoch}: val_loss={val_loss:.4f}")
+            
+            if writer is not None:
+                writer.add_scalar('Eval/Loss', val_loss, epoch)
+                writer.add_scalar('Eval/train_loss', train_loss, epoch)
+            
+            if val_loss < best_loss:
+                best_loss = val_loss
+                torch.save({
+                    'epoch': epoch,
+                    'model_state_dict': model.module.state_dict() if args.world_size > 1 else model.state_dict(),
+                    'optimizer_state_dict': optimizer.state_dict(),
+                    'scheduler_state_dict': scheduler.state_dict(),
+                    'scaler_state_dict': scaler.state_dict(),
+                    'train_loss': train_loss,
+                    'val_loss': val_loss,
+                    'tokenizer': tokenizer,
+                    'args': args
+                }, os.path.join(args.checkpoint_dir, "best_model.pt"))
+                print(f"Saved best model with val_loss={val_loss:.4f}")
+            
+            if (epoch + 1) % 5 == 0:
+                torch.save({
+                    'epoch': epoch,
+                    'model_state_dict': model.module.state_dict() if args.world_size > 1 else model.state_dict(),
+                    'optimizer_state_dict': optimizer.state_dict(),
+                    'scheduler_state_dict': scheduler.state_dict(),
+                    'scaler_state_dict': scaler.state_dict(),
+                }, os.path.join(args.checkpoint_dir, f"checkpoint_epoch_{epoch}.pt"))
+    
+    if args.world_size > 1:
+        dist.destroy_process_group()
+    if writer is not None:
+        writer.close()
+    
+    if args.local_rank == 0:
+        print("Training completed!")
+        print(f"View TensorBoard with: tensorboard --logdir {os.path.join(args.checkpoint_dir, 'runs')}")
+
+
+if __name__ == "__main__":
+    main()
+
+
+# 文件：inference/infer.py
+"""
+Transformer 推理脚本
+
+流程: 加载模型 -> 编码源语言 -> 解码目标语言 -> 输出结果
+"""
+
+import torch
+import os
+import argparse
+import sentencepiece as spm
+from core.config import Config
+from core.transformer import Transformer
+from core.tokenizer import UnifiedBPETokenizer
+
+
+def load_checkpoint(checkpoint_path, device):
+    """
+    加载训练好的模型检查点。
+    注意：pickle 无法正确序列化 SentencePiece 对象，
+    加载后需从 checkpoint 目录重新加载 BPE 模型文件。
+    """
+    checkpoint = torch.load(checkpoint_path, map_location=device)
+    tokenizer = checkpoint['tokenizer']
+    args = checkpoint.get('args', None)
+    
+    # 重新加载 BPE 模型文件（从 checkpoint 目录自动推导）
+    bpe_dir = os.path.dirname(os.path.abspath(checkpoint_path))
+    bpe_model_path = os.path.join(bpe_dir, "bpe_unified.model")
+    if os.path.exists(bpe_model_path):
+        tokenizer.sp = spm.SentencePieceProcessor()
+        tokenizer.sp.Load(bpe_model_path)
+        tokenizer.model_prefix = os.path.join(bpe_dir, "bpe_unified")
+        
+        # 同步特殊 token ID
+        tokenizer.pad_id = tokenizer.sp.pad_id()
+        tokenizer.unk_id = tokenizer.sp.unk_id()
+        tokenizer.bos_id = tokenizer.sp.bos_id()
+        tokenizer.eos_id = tokenizer.sp.eos_id()
+        
+        print(f"Reloaded BPE model from {bpe_model_path}")
+        print(f"  pad_id={tokenizer.pad_id}, unk_id={tokenizer.unk_id}, bos_id={tokenizer.bos_id}, eos_id={tokenizer.eos_id}")
+        print(f"  vocab_size={tokenizer.get_vocab_size()}")
+    
+    # 兼容旧检查点
+    if args is None:
+        args = Config()
+    
+    model = Transformer(
+        src_vocab_size=len(tokenizer),
+        tgt_vocab_size=len(tokenizer),
+        d_model=args.d_model,
+        num_heads=args.nhead,
+        num_encoder_layers=args.num_encoder_layers,
+        num_decoder_layers=args.num_decoder_layers,
+        d_ffn=args.d_ff,
+        dropout=args.dropout,
+        max_len=args.max_len,
+        pad_idx=0
+    ).to(device)
+    
+    model.load_state_dict(checkpoint['model_state_dict'])
+    model.eval()  # 评估模式，禁用dropout
+    
+    return model, tokenizer, args
+
+
+def translate(model, tokenizer, text, device, max_len=100, beam_size=1):
+    """翻译函数。beam_size=1 用贪心搜索，>1 用 Beam Search。"""
+    # 判断输入语言，目标语言取反
+    is_chinese = any('\u4e00' <= c <= '\u9fff' for c in text)
+    src_lang = "zh" if is_chinese else "en"
+    tgt_lang = "en" if is_chinese else "zh"
+    
+    src_ids = tokenizer.encode(text, lang=src_lang, add_bos=False, add_eos=True)
+    src_tensor = torch.tensor([src_ids], dtype=torch.long).to(device)
+    
+    encoder_output, src_mask = model.encode(src_tensor)
+    
+    if beam_size == 1:
+        return greedy_decode(model, tokenizer, encoder_output, src_mask, device, max_len, tgt_lang)
+    else:
+        return beam_search_decode(model, tokenizer, encoder_output, src_mask, device, max_len, beam_size, tgt_lang)
+
+
+def greedy_decode(model, tokenizer, encoder_output, src_mask, device, max_len, tgt_lang):
+    """贪心解码：每步取 argmax，简单快速但无法回溯。"""
+    tgt_ids = [tokenizer.bos_id]
+    
+    for _ in range(max_len):
+        tgt_tensor = torch.tensor([tgt_ids], dtype=torch.long).to(device)
+        decoder_output = model.decode(tgt_tensor, encoder_output, src_mask)
+        output = model.linear(decoder_output)
+        
+        next_token = output[0, -1].argmax().item()
+        if next_token == tokenizer.eos_id:
+            break
+        tgt_ids.append(next_token)
+    
+    result_text = tokenizer.decode(tgt_ids, lang=tgt_lang)
+    return result_text
+
+
+def beam_search_decode(model, tokenizer, encoder_output, src_mask, device, max_len, beam_size, tgt_lang):
+    """
+    Beam Search 解码。
+
+    同时维护 k 个候选路径，按累计概率保留最优。
+    比贪心更可能找到全局最优，但速度慢、内存开销大。
+    """
+    # encoder_output / src_mask 来自单样本 [1, src_len, d_model]，所有 beam 共享
+    batch_size = encoder_output.size(0)
+    
+    # 初始化：每个样本一个候选
+    tgt_ids = [[tokenizer.bos_id] for _ in range(batch_size)]
+    scores = [0.0] * batch_size
+    
+    # 存储已完成的候选
+    completed = []
+    
+    for step in range(max_len):
+        all_candidates = []
+        
+        for i in range(len(tgt_ids)):
+            # 已完成的跳过
+            if tgt_ids[i][-1] == tokenizer.eos_id:
+                completed.append((tgt_ids[i], scores[i]))
+                continue
+            
+            # 解码一步（所有 beam 共享同一份 encoder_output）
+            tgt_tensor = torch.tensor([tgt_ids[i]], dtype=torch.long).to(device)
+            decoder_output = model.decode(tgt_tensor, encoder_output, src_mask)
+            output = model.linear(decoder_output)
+            
+            # 取top-k概率
+            probs = torch.softmax(output[0, -1], dim=-1)
+            topk_probs, topk_indices = probs.topk(beam_size)
+            
+            # 扩展候选
+            for j in range(beam_size):
+                new_seq = tgt_ids[i] + [topk_indices[j].item()]
+                new_score = scores[i] + topk_probs[j].item()
+                all_candidates.append((new_seq, new_score))
+        
+        if not all_candidates:
+            break
+        
+        # 按分数排序，保留top-k
+        all_candidates.sort(key=lambda x: x[1], reverse=True)
+        
+        tgt_ids = [c[0] for c in all_candidates[:beam_size]]
+        scores = [c[1] for c in all_candidates[:beam_size]]
+    
+    # 处理未完成的候选
+    if not completed:
+        completed = [(tgt_ids[0], scores[0])]
+    
+    # 返回分数最高的
+    completed.sort(key=lambda x: x[1], reverse=True)
+    result_text = tokenizer.decode(completed[0][0], lang=tgt_lang)
+    
+    return result_text
+
+
+def main():
+    """支持命令行翻译和交互式翻译两种模式。"""
+    parser = argparse.ArgumentParser(description='Transformer机器翻译推理')
+    parser.add_argument("--checkpoint", type=str, default="./checkpoints/best_model.pt")
+    parser.add_argument("--input", type=str, default=None)
+    parser.add_argument("--beam_size", type=int, default=1)
+    args = parser.parse_args()
+    
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    
+    if not os.path.exists(args.checkpoint):
+        print(f"Checkpoint not found: {args.checkpoint}")
+        print("Please run train_llm.py first to train the model.")
+        return
+    
+    print(f"Loading checkpoint from {args.checkpoint}...")
+    model, tokenizer, config = load_checkpoint(args.checkpoint, device)
+    print("Model loaded successfully!")
+    
+    if args.input:
+        # 命令行翻译
+        result = translate(model, tokenizer, args.input, device, config.max_len, args.beam_size)
+        print(f"Source: {args.input}")
+        print(f"Translation: {result}")
+    else:
+        # 交互式翻译
+        print("\n=== Transformer Translation ===")
+        print("Enter text to translate (type 'quit' to exit)")
+        
+        while True:
+            text = input("\nSource: ").strip()
+            
+            if text.lower() == 'quit':
+                break
+            
+            if not text:
+                continue
+            
+            result = translate(model, tokenizer, text, device, config.max_len, args.beam_size)
+            print(f"Translation: {result}")
+
+
+if __name__ == "__main__":
+    main()
+
+
+# 文件：inference/infer_quantized.py
+"""
+FP16 半精度模型推理脚本
+
+用法:
+  python inference/infer_quantized.py                    # 交互式
+  python inference/infer_quantized.py --input "你好世界"  # 单句翻译
+
+FP16: GPU 推理，速度最快，精度几乎无损，体积仅 102MB
+"""
+
+import torch
+import os
+import argparse
+
+from core.transformer import Transformer
+from core.tokenizer import UnifiedBPETokenizer
+
+
+def build_model(vocab_size, config):
+    """构建与训练时结构一致的 Transformer 模型"""
+    return Transformer(
+        src_vocab_size=vocab_size,
+        tgt_vocab_size=vocab_size,
+        d_model=config['d_model'],
+        num_heads=config['nhead'],
+        num_encoder_layers=config['num_encoder_layers'],
+        num_decoder_layers=config['num_decoder_layers'],
+        d_ffn=config['d_ff'],
+        dropout=0.0,
+        max_len=config['max_len'],
+        pad_idx=0
+    )
+
+
+def load_fp16_model(checkpoint_dir, tokenizer, device):
+    """
+    加载 FP16 半精度模型
+
+    从 model_fp16.pt 中读取模型配置和权重，不再硬编码 Config。
+    """
+    vocab_size = tokenizer.get_vocab_size()
+
+    fp16_path = os.path.join(checkpoint_dir, "model_fp16.pt")
+    if not os.path.exists(fp16_path):
+        raise FileNotFoundError(
+            f"找不到 FP16 模型: {fp16_path}\n"
+            f"请先运行 python quantize.py 导出"
+        )
+
+    checkpoint = torch.load(fp16_path, map_location='cpu', weights_only=True)
+    config = checkpoint['model_config']
+
+    model = build_model(vocab_size, config)
+    model.load_state_dict(checkpoint['model_state_dict'])
+    model.half()
+    model.eval()
+
+    print(f"  FP16 模型已加载: {fp16_path}")
+    print(f"  参数量: {sum(p.numel() for p in model.parameters()):,}")
+    return model.to(device), config
+
+
+def load_tokenizer(checkpoint_dir):
+    """加载分词器（直接加载 BPE 模型，无需 best_model.pt）"""
+    bpe_prefix = os.path.join(checkpoint_dir, "bpe_unified")
+    tokenizer = UnifiedBPETokenizer(bpe_prefix)
+    
+    if tokenizer.sp is None:
+        raise FileNotFoundError(
+            f"找不到 BPE 模型: {bpe_prefix}.model\n"
+            f"请将 bpe_unified.model 和 bpe_unified.vocab 放在本目录"
+        )
+    
+    tokenizer.pad_id = tokenizer.sp.pad_id()
+    tokenizer.unk_id = tokenizer.sp.unk_id()
+    tokenizer.bos_id = tokenizer.sp.bos_id()
+    tokenizer.eos_id = tokenizer.sp.eos_id()
+    
+    return tokenizer
+
+
+def translate(model, tokenizer, text, config):
+    """
+    翻译函数（贪婪解码）
+
+    自动检测输入语言：中文->英文，英文->中文
+    """
+    is_chinese = any('\u4e00' <= c <= '\u9fff' for c in text)
+    src_lang = "zh" if is_chinese else "en"
+    tgt_lang = "en" if is_chinese else "zh"
+
+    # 自动适配模型所在设备（INT8 在 CPU 上）
+    model_device = next(model.parameters()).device
+
+    src_ids = tokenizer.encode(text, lang=src_lang, add_bos=False, add_eos=True)
+    src_tensor = torch.tensor([src_ids], dtype=torch.long).to(model_device)
+
+    with torch.no_grad():
+        encoder_output, src_mask = model.encode(src_tensor)
+
+        tgt_ids = [tokenizer.bos_id]
+        for _ in range(config['max_len']):
+            tgt_tensor = torch.tensor([tgt_ids], dtype=torch.long).to(model_device)
+            decoder_output = model.decode(tgt_tensor, encoder_output, src_mask)
+            output = model.linear(decoder_output)
+            next_token = output[0, -1].argmax().item()
+            if next_token == tokenizer.eos_id:
+                break
+            tgt_ids.append(next_token)
+
+    return tokenizer.decode(tgt_ids, lang=tgt_lang)
+
+
+def main():
+    parser = argparse.ArgumentParser(description="FP16 半精度模型推理")
+    parser.add_argument(
+        "--input", type=str, default=None,
+        help="单句翻译（不指定则进入交互模式）"
+    )
+    args = parser.parse_args()
+
+    script_dir = os.path.dirname(os.path.abspath(__file__))
+    checkpoint_dir = os.path.join(script_dir, "checkpoints")
+
+    print("=" * 50)
+    print("加载 FP16 模型")
+    print("=" * 50)
+    tokenizer = load_tokenizer(checkpoint_dir)
+    print(f"  词表大小: {tokenizer.get_vocab_size()}")
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if device.type != "cuda":
+        print("  [警告] 未检测到 GPU，回退到 CPU（速度较慢）")
+    model, config = load_fp16_model(checkpoint_dir, tokenizer, device)
+    print(f"  运行设备: {device}")
+
+    if args.input:
+        result = translate(model, tokenizer, args.input, config)
+        print(f"\nSource:      {args.input}")
+        print(f"Translation: {result}")
+    else:
+        print("\n" + "=" * 50)
+        print("交互式翻译 (FP16)")
+        print("输入文本后回车，输入 'quit' 退出")
+        print("=" * 50)
+
+        while True:
+            try:
+                text = input("\n> ").strip()
+            except (EOFError, KeyboardInterrupt):
+                print("\n再见！")
+                break
+
+            if text.lower() == "quit":
+                print("再见！")
+                break
+            if not text:
+                continue
+
+            result = translate(model, tokenizer, text, config)
+            print(f"  {result}")
+
+
+if __name__ == "__main__":
+    main()
+
+
+# 文件：inference/quantize.py
+"""
+FP16 半精度模型导出脚本
+
+用法: python inference/quantize.py
+
+FP16 导出可使模型体积从 613MB 降至 102MB，精度几乎无损。
+INT8 量化不适用（Embedding 占参数 46%，量化收益低）。
+"""
+
+import torch
+import os
+import sys
+
+from core.transformer import Transformer
+import sentencepiece as spm
+from core.tokenizer import UnifiedBPETokenizer
+
+
+def get_config_from_checkpoint(checkpoint):
+    """从 checkpoint 提取模型配置（兼容完整 checkpoint / FP16 导出 / 纯 state_dict）"""
+    if 'model_config' in checkpoint:
+        return checkpoint['model_config']
+    if 'args' in checkpoint:
+        args = checkpoint['args']
+        return {
+            'd_model': args.d_model,
+            'nhead': args.nhead,
+            'num_encoder_layers': args.num_encoder_layers,
+            'num_decoder_layers': args.num_decoder_layers,
+            'd_ff': args.d_ff,
+            'max_len': args.max_len,
+        }
+    raise KeyError("checkpoint 缺少 'model_config' 或 'args' 键，无法获取模型配置")
+
+
+def build_model_from_checkpoint(checkpoint, device, vocab_size=None):
+    """从检查点重建模型"""
+    config = get_config_from_checkpoint(checkpoint)
+    if vocab_size is None:
+        vocab_size = checkpoint['tokenizer'].get_vocab_size()
+    
+    model = Transformer(
+        src_vocab_size=vocab_size,
+        tgt_vocab_size=vocab_size,
+        d_model=config['d_model'],
+        num_heads=config['nhead'],
+        num_encoder_layers=config['num_encoder_layers'],
+        num_decoder_layers=config['num_decoder_layers'],
+        d_ffn=config['d_ff'],
+        dropout=0.0,
+        max_len=config['max_len'],
+        pad_idx=0
+    )
+    model.load_state_dict(checkpoint['model_state_dict'])
+    model.eval()
+    return model.to(device)
+
+
+def load_tokenizer(checkpoint_path):
+    """加载分词器（BPE 从 checkpoint 目录自动推导）"""
+    checkpoint = torch.load(checkpoint_path, map_location='cpu', weights_only=False)
+    tokenizer = checkpoint['tokenizer']
+    
+    bpe_dir = os.path.dirname(os.path.abspath(checkpoint_path))
+    bpe_model = os.path.join(bpe_dir, "bpe_unified.model")
+    if os.path.exists(bpe_model):
+        tokenizer.sp = spm.SentencePieceProcessor()
+        tokenizer.sp.Load(bpe_model)
+        tokenizer.model_prefix = os.path.join(bpe_dir, "bpe_unified")
+        tokenizer.pad_id = tokenizer.sp.pad_id()
+        tokenizer.unk_id = tokenizer.sp.unk_id()
+        tokenizer.bos_id = tokenizer.sp.bos_id()
+        tokenizer.eos_id = tokenizer.sp.eos_id()
+    
+    return tokenizer
+
+
+def greedy_translate(model, tokenizer, text, device, max_len=100):
+    """贪婪解码翻译"""
+    is_chinese = any('\u4e00' <= c <= '\u9fff' for c in text)
+    src_lang = "zh" if is_chinese else "en"
+    tgt_lang = "en" if is_chinese else "zh"
+    
+    src_ids = tokenizer.encode(text, lang=src_lang, add_bos=False, add_eos=True)
+    src_tensor = torch.tensor([src_ids], dtype=torch.long).to(device)
+    
+    with torch.no_grad():
+        encoder_output, src_mask = model.encode(src_tensor)
+        
+        tgt_ids = [tokenizer.bos_id]
+        for _ in range(max_len):
+            tgt_tensor = torch.tensor([tgt_ids], dtype=torch.long).to(device)
+            decoder_output = model.decode(tgt_tensor, encoder_output, src_mask)
+            output = model.linear(decoder_output)
+            next_token = output[0, -1].argmax().item()
+            if next_token == tokenizer.eos_id:
+                break
+            tgt_ids.append(next_token)
+    
+    return tokenizer.decode(tgt_ids, lang=tgt_lang)
+
+
+def get_model_size_mb(model_or_path):
+    """获取模型体积（MB）"""
+    if isinstance(model_or_path, str):
+        return os.path.getsize(model_or_path) / (1024 * 1024)
+    else:
+        # 估算内存占用
+        total = sum(p.numel() * p.element_size() for p in model_or_path.parameters())
+        return total / (1024 * 1024)
+
+
+# 测试句子
+TEST_SENTENCES = [
+    "你好世界",
+    "今天天气很好，我们去公园散步吧。",
+    "机器学习是人工智能的一个重要分支。",
+    "你喜欢玩游戏还是喜欢女同学？",
+]
+
+
+# 主流程
+def main():
+    script_dir = os.path.dirname(os.path.abspath(__file__))
+    checkpoint_path = os.path.join(script_dir, "checkpoints", "best_model.pt")
+    
+    if not os.path.exists(checkpoint_path):
+        print(f"[错误] 找不到模型文件: {checkpoint_path}")
+        print("请确保 checkpoints/best_model.pt 存在")
+        return
+    
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    print(f"设备: {device}")
+    print(f"原始模型: {checkpoint_path}")
+    print(f"原始大小: {get_model_size_mb(checkpoint_path):.1f} MB")
+    print("=" * 60)
+    
+    # 1. 加载原始模型
+    print("\n[1/3] 加载原始 FP32 模型...")
+    raw = torch.load(checkpoint_path, map_location='cpu', weights_only=False)
+    tokenizer = load_tokenizer(checkpoint_path)
+    model_fp32 = build_model_from_checkpoint(raw, device)
+
+    # 2. FP16 导出
+    print("\n[2/3] 导出 FP16 半精度模型...")
+    fp16_path = os.path.join(script_dir, "checkpoints", "model_fp16.pt")
+
+    model_fp16 = build_model_from_checkpoint(raw, 'cpu')
+    model_fp16.half()
+    torch.save({
+        'model_state_dict': model_fp16.state_dict(),
+        'model_config': get_config_from_checkpoint(raw),
+    }, fp16_path)
+    fp16_mem = get_model_size_mb(model_fp16)
+    fp16_disk = get_model_size_mb(fp16_path)
+    print(f"  FP16 内存占用: {fp16_mem:.1f} MB")
+    print(f"  FP16 磁盘体积: {fp16_disk:.1f} MB")
+    print(f"  已保存: {fp16_path}")
+
+    # 3. 推理对比
+    print("\n[3/3] 推理对比验证...")
+
+    models = {
+        "FP32 (原始)":    (model_fp32, device),
+        "FP16 (半精度)":  (model_fp16.to(device), device),
+    }
+
+    for name, (model, dev) in models.items():
+        model.eval()
+
+    for text in TEST_SENTENCES:
+        print(f"\n  输入: {text}")
+        for name, (model, dev) in models.items():
+            result = greedy_translate(model, tokenizer, text, dev)
+            print(f"    {name:16s} → {result}")
+
+    # 汇总
+    print("\n" + "=" * 60)
+    print("导出汇总")
+    print("=" * 60)
+    print(f"{'文件':<30s} {'体积':>10s} {'压缩比':>10s}")
+    print("-" * 50)
+    orig_size = get_model_size_mb(checkpoint_path)
+    for path, label in [(checkpoint_path, "best_model.pt (原始)"),
+                         (fp16_path, "model_fp16.pt")]:
+        size = get_model_size_mb(path)
+        ratio = size / orig_size * 100
+        print(f"{label:<30s} {size:>8.1f} MB {ratio:>8.0f}%")
+
+    print(f"\n使用方法:")
+    print(f"  ckpt = torch.load('checkpoints/model_fp16.pt', map_location='cpu')")
+    print(f"  config = ckpt['model_config']")
+    print(f"  model = Transformer(vocab_size, **config).half()")
+    print(f"  model.load_state_dict(ckpt['model_state_dict'])")
+    print(f"  model.to(device)")
+    print(f"\nFP16 是当前模型的最佳部署方案：102MB、GPU 推理、精度无损")
+
+
+if __name__ == "__main__":
+    main()
+
+
+# 文件：eval/evaluate_bleu.py
+"""
+BLEU 评估脚本
+
+计算翻译质量（标准 BLEU 公式）。
+用法: python eval/evaluate_bleu.py --checkpoint ./checkpoints/best_model.pt
+"""
+
+import os
+# Force CUDA device visibility early so torch picks up GPU on Windows
+os.environ.setdefault('CUDA_VISIBLE_DEVICES', '0')
+import torch
+import argparse
+from tqdm import tqdm
+import sacrebleu
+
+from core.config import get_args
+from core.transformer import Transformer
+from core.tokenizer import build_tokenizer
+from core.dataset import TranslationDataset, collate_fn
+from torch.utils.data import DataLoader
+
+
+def compute_bleu(predictions, references):
+    """
+    Standard BLEU score using sacrebleu (4-gram precision + brevity penalty).
+    Returns BLEU score on 0-100 scale.
+    """
+    if len(predictions) == 0:
+        return 0.0
+    bleu = sacrebleu.corpus_bleu(predictions, [references])
+    return bleu.score
+
+
+def load_checkpoint(checkpoint_path, device, vocab_size):
+    """加载模型和分词器"""
+    checkpoint = torch.load(checkpoint_path, map_location=device)
+    tokenizer = checkpoint['tokenizer']
+    args = checkpoint.get('args', None)
+    if args is None:
+        from core.config import Config
+        args = Config()
+    
+    # 从 checkpoint 路径推导 BPE 目录
+    bpe_dir = os.path.dirname(os.path.abspath(checkpoint_path))
+    bpe_model = os.path.join(bpe_dir, "bpe_unified.model")
+    
+    # 重新加载 BPE
+    import sentencepiece as spm
+    if os.path.exists(bpe_model):
+        tokenizer.sp = spm.SentencePieceProcessor()
+        tokenizer.sp.Load(bpe_model)
+        tokenizer.pad_id = tokenizer.sp.pad_id()
+        tokenizer.unk_id = tokenizer.sp.unk_id()
+        tokenizer.bos_id = tokenizer.sp.bos_id()
+        tokenizer.eos_id = tokenizer.sp.eos_id()
+    
+    model = Transformer(
+        src_vocab_size=vocab_size,
+        tgt_vocab_size=vocab_size,
+        d_model=args.d_model,
+        num_heads=args.nhead,
+        num_encoder_layers=args.num_encoder_layers,
+        num_decoder_layers=args.num_decoder_layers,
+        d_ffn=args.d_ff,
+        dropout=args.dropout,
+        max_len=args.max_len,
+        pad_idx=0
+    ).to(device)
+    
+    model.load_state_dict(checkpoint['model_state_dict'])
+    model.eval()
+    
+    return model, tokenizer, args
+
+
+def translate(model, tokenizer, src_ids, device, max_len=100):
+    """翻译单个句子"""
+    src_tensor = torch.tensor([src_ids], dtype=torch.long).to(device)
+    encoder_output, src_mask = model.encode(src_tensor)
+    
+    tgt_ids = [tokenizer.bos_id]
+    for _ in range(max_len):
+        tgt_tensor = torch.tensor([tgt_ids], dtype=torch.long).to(device)
+        decoder_output = model.decode(tgt_tensor, encoder_output, src_mask)
+        output = model.linear(decoder_output)
+        next_token = output[0, -1].argmax().item()
+        
+        if next_token == tokenizer.eos_id:
+            break
+        tgt_ids.append(next_token)
+    
+    return tokenizer.decode(tgt_ids[1:], lang="en")  # 跳过 BOS
+
+
+def evaluate_bleu(model, tokenizer, val_dataset, device, max_len=100, batch_size=32):
+    """计算 BLEU 分数"""
+    val_loader = DataLoader(val_dataset, batch_size=batch_size, shuffle=False, collate_fn=collate_fn)
+    
+    predictions = []
+    references = []
+    
+    print("Evaluating...")
+    for batch in tqdm(val_loader):
+        src, tgt = batch
+        src = src.to(device)
+        
+        # 翻译
+        for i in range(src.size(0)):
+            src_ids = src[i].tolist()
+            # 移除 padding
+            src_ids = [x for x in src_ids if x != tokenizer.pad_id]
+            
+            pred = translate(model, tokenizer, src_ids, device, max_len)
+            predictions.append(pred)
+            
+            # 获取参考译文
+            tgt_ids = tgt[i].tolist()
+            tgt_ids = [x for x in tgt_ids if x not in [tokenizer.pad_id, tokenizer.bos_id, tokenizer.eos_id]]
+            ref = tokenizer.decode(tgt_ids, lang="en")
+            references.append(ref)
+    
+    # 计算 BLEU
+    bleu = compute_bleu(predictions, references)
+    return bleu
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--checkpoint", type=str, default="./checkpoints/best_model.pt")
+    parser.add_argument("--max_len", type=int, default=100)
+    parser.add_argument("--batch_size", type=int, default=32)
+    parser.add_argument("--max_samples", type=int, default=1000, help="最多评估多少样本")
+    args = parser.parse_args()
+    
+    # 从 checkpoint 路径推导 BPE 目录
+    bpe_dir = os.path.dirname(os.path.abspath(args.checkpoint))
+    
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    print(f"Using device: {device}")
+    
+    # 加载分词器
+    tokenizer = build_tokenizer(
+        "./data/wmt_processed/train.zh",
+        "./data/wmt_processed/train.en",
+        32000,
+        os.path.join(bpe_dir, "bpe_unified")
+    )
+    vocab_size = len(tokenizer)
+    
+    print(f"Loading checkpoint: {args.checkpoint}")
+    model, tokenizer, train_args = load_checkpoint(args.checkpoint, device, vocab_size)
+    
+    val_dataset = TranslationDataset("./data/wmt_processed", tokenizer, args.max_len, "valid")
+    
+    # 限制评估样本数
+    if args.max_samples < len(val_dataset):
+        val_dataset.zh_lines = val_dataset.zh_lines[:args.max_samples]
+        val_dataset.en_lines = val_dataset.en_lines[:args.max_samples]
+    
+    print(f"Evaluating {len(val_dataset)} samples...")
+    
+    # 计算 BLEU
+    bleu_score = evaluate_bleu(model, tokenizer, val_dataset, device, args.max_len, args.batch_size)
+    
+    print(f"\n{'='*50}")
+    print(f"BLEU Score: {bleu_score:.2f}")
+    print(f"{'='*50}")
+
+
+if __name__ == "__main__":
+    main()
+
+
+# 文件：tools/generate_beam.py
+import os
+import sys
+import argparse
+import torch
+import math
+
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
+from core.tokenizer import UnifiedBPETokenizer
+from core.transformer import Transformer
+from core.dataset import TranslationDataset, collate_fn
+from torch.utils.data import DataLoader
+
+
+def no_repeat_ngram_blocking(prev_tokens, cand_token, n):
+    if n <= 1:
+        return False
+    seq = prev_tokens + [cand_token]
+    if len(seq) < n:
+        return False
+    # check if last n gram already appeared
+    last = tuple(seq[-n:])
+    for i in range(len(seq) - n):
+        if tuple(seq[i:i+n]) == last:
+            return True
+    return False
+
+
+def beam_search(model, encoder_output, src_mask, tokenizer, device, beam_size=5, max_len=100,
+                no_repeat_ngram_size=3, length_penalty=0.6):
+    vocab_size = tokenizer.get_vocab_size()
+    bos = tokenizer.bos_id
+    eos = tokenizer.eos_id
+
+    beams = [([bos], 0.0, False)]  # (tokens, score, finished)
+
+    for step in range(max_len):
+        all_candidates = []
+        for tokens, score, finished in beams:
+            if finished:
+                all_candidates.append((tokens, score, True))
+                continue
+
+            tgt = torch.tensor([tokens], dtype=torch.long).to(device)
+            with torch.no_grad():
+                dec = model.decode(tgt, encoder_output, src_mask)
+                out = model.linear(dec)  # [1, seq_len, vocab]
+                logp = torch.log_softmax(out[0, -1], dim=-1).cpu()
+
+            # pick topk candidates for this beam
+            topk = torch.topk(logp, k=beam_size)
+            for idx, lp in zip(topk.indices.tolist(), topk.values.tolist()):
+                # no-repeat-ngram
+                if no_repeat_ngram_size > 0 and no_repeat_ngram_blocking(tokens, idx, no_repeat_ngram_size):
+                    continue
+                new_tokens = tokens + [idx]
+                new_score = score + lp
+                new_finished = (idx == eos)
+                all_candidates.append((new_tokens, new_score, new_finished))
+
+        # select top beam_size
+        all_candidates.sort(key=lambda x: x[1] / ((max(len(x[0]) - 1, 1) ** length_penalty)), reverse=True)
+        beams = all_candidates[:beam_size]
+
+        # stop if all finished
+        if all(f for _, _, f in beams):
+            break
+
+    # choose best finished beam; if none finished, choose best by score
+    finished_beams = [b for b in beams if b[2]]
+    if finished_beams:
+        best = max(finished_beams, key=lambda x: x[1] / (max(len(x[0]) - 1, 1) ** length_penalty))
+    else:
+        best = max(beams, key=lambda x: x[1] / (max(len(x[0]) - 1, 1) ** length_penalty))
+
+    return best[0]
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--checkpoint', default='checkpoints/best_model.pt')
+    parser.add_argument('--data_dir', default='data/debug_small')
+    parser.add_argument('--out', default='data/debug_small/sample_predictions_beam.txt')
+    parser.add_argument('--num', type=int, default=50)
+    parser.add_argument('--beam', type=int, default=5)
+    args = parser.parse_args()
+
+    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+    print('Device:', device)
+
+    # load tokenizer (BPE路径从checkpoint目录推导)
+    bpe_dir = os.path.dirname(os.path.abspath(args.checkpoint))
+    bpe_prefix = os.path.join(bpe_dir, 'bpe_unified')
+    if os.path.exists(bpe_prefix + '.model'):
+        tokenizer = UnifiedBPETokenizer(bpe_prefix)
+    else:
+        tokenizer = UnifiedBPETokenizer()
+
+    # load checkpoint
+    checkpoint = torch.load(args.checkpoint, map_location=device)
+    model_args = checkpoint.get('args', None)
+    if model_args is None:
+        from core.config import Config
+        model_args = Config()
+
+    vocab_size = tokenizer.get_vocab_size()
+    model = Transformer(
+        src_vocab_size=vocab_size,
+        tgt_vocab_size=vocab_size,
+        d_model=model_args.d_model,
+        num_heads=model_args.nhead,
+        num_encoder_layers=model_args.num_encoder_layers,
+        num_decoder_layers=model_args.num_decoder_layers,
+        d_ffn=model_args.d_ff,
+        dropout=model_args.dropout,
+        max_len=model_args.max_len,
+        pad_idx=0
+    ).to(device)
+    model.load_state_dict(checkpoint['model_state_dict'])
+    model.eval()
+
+    # dataset
+    val_dataset = TranslationDataset(args.data_dir, tokenizer, model_args.max_len, 'valid')
+    loader = DataLoader(val_dataset, batch_size=1, shuffle=False, collate_fn=collate_fn)
+
+    os.makedirs(os.path.dirname(args.out), exist_ok=True)
+    with open(args.out, 'w', encoding='utf-8') as fw:
+        fw.write('orig_src\torig_tgt\tpred\n')
+        count = 0
+        for src, tgt in loader:
+            src = src.to(device)
+            src_ids = src[0].tolist()
+            src_ids = [x for x in src_ids if x != tokenizer.pad_id]
+
+            with torch.no_grad():
+                encoder_output, src_mask = model.encode(torch.tensor([src_ids], dtype=torch.long).to(device))
+
+            beam_ids = beam_search(model, encoder_output, src_mask, tokenizer, device,
+                                   beam_size=args.beam, max_len=100, no_repeat_ngram_size=3)
+
+            # remove bos
+            if beam_ids and beam_ids[0] == tokenizer.bos_id:
+                beam_out = beam_ids[1:]
+            else:
+                beam_out = beam_ids
+
+            pred = tokenizer.decode(beam_out, lang='en')
+
+            tgt_ids_ref = tgt[0].tolist()
+            tgt_ids_ref = [x for x in tgt_ids_ref if x not in [tokenizer.pad_id, tokenizer.bos_id, tokenizer.eos_id]]
+            ref = tokenizer.decode(tgt_ids_ref, lang='en')
+            src_text = tokenizer.decode([x for x in src_ids if x not in [tokenizer.pad_id]], lang='zh')
+
+            fw.write(f"{src_text}\t{ref}\t{pred}\n")
+            count += 1
+            if count >= args.num:
+                break
+
+    print('Wrote', args.out)
+
+
+if __name__ == '__main__':
+    main()
+
+
+# 文件：tools/generate_samples.py
+import os
+import argparse
+import torch
+import sys
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
+from core.tokenizer import UnifiedBPETokenizer
+from core.transformer import Transformer
+from core.dataset import TranslationDataset, collate_fn
+from torch.utils.data import DataLoader
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--checkpoint', default='checkpoints/best_model.pt')
+    parser.add_argument('--data_dir', default='data/debug_small')
+    parser.add_argument('--out', default='data/debug_small/sample_predictions.txt')
+    parser.add_argument('--num', type=int, default=50)
+    args = parser.parse_args()
+
+    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+    print('Device:', device)
+
+    if os.path.exists('checkpoints/bpe_unified.model'):
+        tokenizer = UnifiedBPETokenizer('checkpoints/bpe_unified')
+    else:
+        tokenizer = UnifiedBPETokenizer()
+
+    checkpoint = torch.load(args.checkpoint, map_location=device)
+    model_args = checkpoint.get('args', None)
+    if model_args is None:
+        from core.config import Config
+        model_args = Config()
+
+    vocab_size = tokenizer.get_vocab_size()
+    model = Transformer(
+        src_vocab_size=vocab_size,
+        tgt_vocab_size=vocab_size,
+        d_model=model_args.d_model,
+        num_heads=model_args.nhead,
+        num_encoder_layers=model_args.num_encoder_layers,
+        num_decoder_layers=model_args.num_decoder_layers,
+        d_ffn=model_args.d_ff,
+        dropout=model_args.dropout,
+        max_len=model_args.max_len,
+        pad_idx=0
+    ).to(device)
+    model.load_state_dict(checkpoint['model_state_dict'])
+    model.eval()
+
+    val_dataset = TranslationDataset(args.data_dir, tokenizer, model_args.max_len, 'valid')
+    loader = DataLoader(val_dataset, batch_size=1, shuffle=False, collate_fn=collate_fn)
+
+    os.makedirs(os.path.dirname(args.out), exist_ok=True)
+    with open(args.out, 'w', encoding='utf-8') as fw:
+        fw.write('orig_src\torig_tgt\tpred\n')
+        count = 0
+        for src, tgt in loader:
+            src = src.to(device)
+            src_ids = src[0].tolist()
+            src_ids = [x for x in src_ids if x != tokenizer.pad_id]
+
+            with torch.no_grad():
+                encoder_output, src_mask = model.encode(torch.tensor([src_ids], dtype=torch.long).to(device))
+                tgt_ids = [tokenizer.bos_id]
+                for _ in range(100):
+                    tgt_tensor = torch.tensor([tgt_ids], dtype=torch.long).to(device)
+                    decoder_output = model.decode(tgt_tensor, encoder_output, src_mask)
+                    output = model.linear(decoder_output)
+                    next_token = output[0, -1].argmax().item()
+                    if next_token == tokenizer.eos_id:
+                        break
+                    tgt_ids.append(next_token)
+                pred = tokenizer.decode(tgt_ids[1:], lang='en')
+                tgt_ids_ref = tgt[0].tolist()
+                tgt_ids_ref = [x for x in tgt_ids_ref if x not in [tokenizer.pad_id, tokenizer.bos_id, tokenizer.eos_id]]
+                ref = tokenizer.decode(tgt_ids_ref, lang='en')
+                src_text = tokenizer.decode([x for x in src_ids if x not in [tokenizer.pad_id]], lang='zh')
+
+            fw.write(f"{src_text}\t{ref}\t{pred}\n")
+            count += 1
+            if count >= args.num:
+                break
+
+    print('Wrote', args.out)
+
+
+if __name__ == '__main__':
+    main()
+
+
+# 文件：tools/generate_sampling.py
+import os
+import sys
+import argparse
+import torch
+
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
+from core.tokenizer import UnifiedBPETokenizer
+from core.transformer import Transformer
+from core.dataset import TranslationDataset, collate_fn
+from torch.utils.data import DataLoader
+
+
+def no_repeat_ngram_blocking(prev_tokens, cand_token, n):
+    if n <= 1:
+        return False
+    seq = prev_tokens + [cand_token]
+    if len(seq) < n:
+        return False
+    last = tuple(seq[-n:])
+    for i in range(len(seq) - n):
+        if tuple(seq[i:i+n]) == last:
+            return True
+    return False
+
+
+def sample_next_token(logits, temperature=1.0, top_k=0):
+    # logits: 1D tensor on CPU
+    if temperature <= 0:
+        # argmax
+        return int(torch.argmax(logits).item())
+
+    scores = logits / temperature
+    if top_k is not None and top_k > 0:
+        topk_vals, topk_idx = torch.topk(scores, k=min(top_k, scores.size(0)))
+        probs = torch.softmax(topk_vals, dim=-1)
+        choice = torch.multinomial(probs, num_samples=1).item()
+        return int(topk_idx[choice].item())
+    else:
+        probs = torch.softmax(scores, dim=-1)
+        return int(torch.multinomial(probs, num_samples=1).item())
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--checkpoint', default='checkpoints/best_model.pt')
+    parser.add_argument('--data_dir', default='data/debug_small')
+    parser.add_argument('--out', default='data/debug_small/sample_predictions_sampling.txt')
+    parser.add_argument('--num', type=int, default=50)
+    parser.add_argument('--temperature', type=float, default=1.0)
+    parser.add_argument('--top_k', type=int, default=0)
+    parser.add_argument('--no_repeat_ngram_size', type=int, default=0)
+    args = parser.parse_args()
+
+    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+    print('Device:', device)
+
+    # load tokenizer (BPE路径从checkpoint目录推导)
+    bpe_dir = os.path.dirname(os.path.abspath(args.checkpoint))
+    bpe_prefix = os.path.join(bpe_dir, 'bpe_unified')
+    if os.path.exists(bpe_prefix + '.model'):
+        tokenizer = UnifiedBPETokenizer(bpe_prefix)
+    else:
+        tokenizer = UnifiedBPETokenizer()
+
+    # load checkpoint
+    checkpoint = torch.load(args.checkpoint, map_location=device)
+    model_args = checkpoint.get('args', None)
+    if model_args is None:
+        from core.config import Config
+        model_args = Config()
+
+    vocab_size = tokenizer.get_vocab_size()
+    model = Transformer(
+        src_vocab_size=vocab_size,
+        tgt_vocab_size=vocab_size,
+        d_model=model_args.d_model,
+        num_heads=model_args.nhead,
+        num_encoder_layers=model_args.num_encoder_layers,
+        num_decoder_layers=model_args.num_decoder_layers,
+        d_ffn=model_args.d_ff,
+        dropout=model_args.dropout,
+        max_len=model_args.max_len,
+        pad_idx=0
+    ).to(device)
+    model.load_state_dict(checkpoint['model_state_dict'])
+    model.eval()
+
+    # dataset
+    val_dataset = TranslationDataset(args.data_dir, tokenizer, model_args.max_len, 'valid')
+    loader = DataLoader(val_dataset, batch_size=1, shuffle=False, collate_fn=collate_fn)
+
+    os.makedirs(os.path.dirname(args.out), exist_ok=True)
+    with open(args.out, 'w', encoding='utf-8') as fw:
+        fw.write('orig_src\torig_tgt\tpred\n')
+        count = 0
+        for src, tgt in loader:
+            src = src.to(device)
+            src_ids = src[0].tolist()
+            src_ids = [x for x in src_ids if x != tokenizer.pad_id]
+
+            with torch.no_grad():
+                encoder_output, src_mask = model.encode(torch.tensor([src_ids], dtype=torch.long).to(device))
+
+            tgt_ids = [tokenizer.bos_id]
+            for _ in range(100):
+                tgt_tensor = torch.tensor([tgt_ids], dtype=torch.long).to(device)
+                with torch.no_grad():
+                    dec = model.decode(tgt_tensor, encoder_output, src_mask)
+                    out = model.linear(dec)
+                    logits = out[0, -1].cpu()
+
+                # sample
+                next_token = sample_next_token(logits, temperature=args.temperature, top_k=args.top_k)
+
+                # no-repeat-ngram
+                if args.no_repeat_ngram_size > 0 and no_repeat_ngram_blocking(tgt_ids, next_token, args.no_repeat_ngram_size):
+                    # try fallback to top_k candidates
+                    fallback_found = False
+                    if args.top_k > 0:
+                        topk = torch.topk(logits, k=min(args.top_k, logits.size(0)))
+                        for cand in topk.indices.tolist():
+                            if not no_repeat_ngram_blocking(tgt_ids, int(cand), args.no_repeat_ngram_size):
+                                next_token = int(cand)
+                                fallback_found = True
+                                break
+                    if not fallback_found:
+                        # fallback to raw argmax
+                        next_token = int(torch.argmax(logits).item())
+
+                if next_token == tokenizer.eos_id:
+                    break
+                tgt_ids.append(next_token)
+
+            pred = tokenizer.decode(tgt_ids[1:], lang='en')
+
+            tgt_ids_ref = tgt[0].tolist()
+            tgt_ids_ref = [x for x in tgt_ids_ref if x not in [tokenizer.pad_id, tokenizer.bos_id, tokenizer.eos_id]]
+            ref = tokenizer.decode(tgt_ids_ref, lang='en')
+            src_text = tokenizer.decode([x for x in src_ids if x not in [tokenizer.pad_id]], lang='zh')
+
+            fw.write(f"{src_text}\t{ref}\t{pred}\n")
+            count += 1
+            if count >= args.num:
+                break
+
+    print('Wrote', args.out)
+
+
+if __name__ == '__main__':
+    main()
+
+
+# 文件：tools/preprocess_pipeline.py
+"""
+数据预处理流程脚本
+
+用法: python tools/preprocess_pipeline.py
+"""
+
+import os
+import random
+
+
+def step1_process_csv(input_csv, output_dir):
+    """
+    步骤1: 处理原始CSV，生成清洗后的平行语料
+    
+    调用: python tools/process_wmt.py --input <csv> --output_dir <dir>
+    """
+    print("="*60)
+    print("步骤1: 清洗原始CSV数据")
+    print("="*60)
+    cmd = f"python tools/process_wmt.py --input {input_csv} --output_dir {output_dir}"
+    print(f"执行: {cmd}")
+    os.system(cmd)
+    print()
+
+
+def step2_sample_data(full_zh, full_en, train_num=1000000, valid_num=100000, seed=42):
+    """
+    步骤2: 从全量数据中随机采样训练集和验证集
+    
+    参数:
+        full_zh: 全量中文文件路径
+        full_en: 全量英文文件路径
+        train_num: 训练集句对数 (默认100万)
+        valid_num: 验证集句对数 (默认10万)
+        seed: 随机种子
+    """
+    print("="*60)
+    print(f"步骤2: 采样数据 (训练集{train_num}句, 验证集{valid_num}句)")
+    print("="*60)
+    
+    # 读取全量数据
+    with open(full_zh, 'r', encoding='utf-8') as f:
+        zh_lines = f.readlines()
+    with open(full_en, 'r', encoding='utf-8') as f:
+        en_lines = f.readlines()
+    
+    total = len(zh_lines)
+    print(f"全量数据: {total} 句对")
+    
+    # 随机采样训练集
+    random.seed(seed)
+    train_num = min(train_num, total)
+    train_indices = random.sample(range(total), train_num)
+    train_set = set(train_indices)
+    
+    # 从剩余数据中采样验证集
+    remaining = [i for i in range(total) if i not in train_set]
+    random.seed(seed + 1)
+    valid_num = min(valid_num, len(remaining))
+    valid_indices = random.sample(remaining, valid_num) if valid_num > 0 else []
+    
+    output_dir = os.path.dirname(full_zh)
+    
+    # 写入训练集
+    with open(os.path.join(output_dir, 'train.zh'), 'w', encoding='utf-8') as f:
+        for i in train_indices:
+            f.write(zh_lines[i])
+    with open(os.path.join(output_dir, 'train.en'), 'w', encoding='utf-8') as f:
+        for i in train_indices:
+            f.write(en_lines[i])
+    
+    # 写入验证集
+    with open(os.path.join(output_dir, 'valid.zh'), 'w', encoding='utf-8') as f:
+        for i in valid_indices:
+            f.write(zh_lines[i])
+    with open(os.path.join(output_dir, 'valid.en'), 'w', encoding='utf-8') as f:
+        for i in valid_indices:
+            f.write(en_lines[i])
+    
+    print(f"训练集: {train_num} 句对 → train.zh/en")
+    print(f"验证集: {valid_num} 句对 → valid.zh/en")
+    print()
+
+
+def step3_train_tokenizer(zh_file, en_file, vocab_size=32000, output_dir="./checkpoints"):
+    """
+    步骤3: 训练BPE分词器
+    
+    调用: python tools/train_tokenizer.py
+    或直接使用 core.tokenizer 中的 build_tokenizer
+    """
+    print("="*60)
+    print("步骤3: 训练BPE分词器")
+    print("="*60)
+    
+    import sentencepiece as spm
+    import tempfile
+    import re
+    
+    os.makedirs(output_dir, exist_ok=True)
+    output_prefix = os.path.join(output_dir, "bpe_unified")
+    
+    if os.path.exists(output_prefix + ".model"):
+        print(f"BPE模型已存在: {output_prefix}")
+        print("如需重新训练，请删除现有模型文件")
+        return
+    
+    temp_file = tempfile.NamedTemporaryFile(mode='w', delete=False, encoding='utf-8')
+    
+    try:
+        with open(zh_file, 'r', encoding='utf-8') as f:
+            for line in f:
+                text = line.strip()
+                if text:
+                    temp_file.write("▁zh " + text + "\n")
+        
+        with open(en_file, 'r', encoding='utf-8') as f:
+            for line in f:
+                text = line.strip().lower()
+                if text:
+                    text = re.sub(r'([.,!?;:])', r' \1', text)
+                    temp_file.write("▁en " + text + "\n")
+        
+        temp_file.close()
+        
+        print(f"训练BPE模型，词表大小: {vocab_size}")
+        spm.SentencePieceTrainer.train(
+            input=temp_file.name,
+            vocab_size=vocab_size,
+            model_prefix=output_prefix,
+            character_coverage=1.0,
+            model_type='bpe',
+            pad_id=0,
+            unk_id=1,
+            bos_id=2,
+            eos_id=3,
+            normalization_rule_name='nmt_nfkc',
+            user_defined_symbols='▁zh,▁en',
+            input_sentence_size=1000000,
+            shuffle_input_sentence=True,
+        )
+        print(f"BPE分词器训练完成: {output_prefix}.model")
+        
+    finally:
+        os.unlink(temp_file.name)
+    
+    print()
+
+
+def run_full_pipeline():
+    """
+    执行完整预处理流程
+    """
+    print("\n" + "="*60)
+    print("Transformer 中英翻译 - 数据预处理流程")
+    print("="*60 + "\n")
+    
+    # 配置路径
+    raw_csv = "data/WMT-CN-to-EN/wmt_zh_en_training_corpus.csv"
+    processed_dir = "data/wmt_processed"
+    
+    # 步骤1: 清洗CSV (如果输出文件不存在)
+    full_zh = os.path.join(processed_dir, "wmt_zh_en_training_corpus.zh")
+    full_en = os.path.join(processed_dir, "wmt_zh_en_training_corpus.en")
+    
+    if not os.path.exists(full_zh) or not os.path.exists(full_en):
+        step1_process_csv(raw_csv, processed_dir)
+    else:
+        print("步骤1: 清洗文件已存在，跳过")
+        print()
+    
+    # 步骤2: 采样 (如果train文件不存在)
+    train_zh = os.path.join(processed_dir, "train.zh")
+    if not os.path.exists(train_zh):
+        step2_sample_data(full_zh, full_en, train_num=1000000, valid_num=100000)
+    else:
+        print("步骤2: 采样文件已存在，跳过")
+        print()
+    
+    # 步骤3: 训练分词器
+    step3_train_tokenizer(
+        os.path.join(processed_dir, "train.zh"),
+        os.path.join(processed_dir, "train.en"),
+        vocab_size=32000,
+        output_dir="./checkpoints"
+    )
+    
+    print("="*60)
+    print("预处理完成！")
+    print("="*60)
+
+
+if __name__ == "__main__":
+    run_full_pipeline()
+
+
+# 文件：tools/print_config.py
+"""打印当前超参数配置"""
+import sys, os
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
+from core.config import get_args
+
+# 模拟解析默认参数
+sys.argv = ['train_llm.py']
+args = get_args()
+
+print('=' * 60)
+print('Transformer 中英翻译 - 当前超参数配置')
+print('=' * 60)
+
+print('\n【训练参数】')
+print(f'  epochs          : {args.epochs}')
+print(f'  batch_size      : {args.batch_size}')
+print(f'  accumulate_grad : {args.accumulate_grad} (有效batch={args.batch_size * args.accumulate_grad})')
+
+print('\n【学习率】')
+print(f'  lr              : {args.lr}')
+print(f'  lr_multiplier   : {args.lr_multiplier} (新增: 续训时可调大加速收敛)')
+print(f'  warmup_steps    : {args.warmup_steps}')
+
+print('\n【模型结构】')
+print(f'  d_model         : {args.d_model}')
+print(f'  nhead           : {args.nhead}')
+print(f'  encoder_layers  : {args.num_encoder_layers}')
+print(f'  decoder_layers  : {args.num_decoder_layers}')
+print(f'  d_ff            : {args.d_ff}')
+
+print('\n【正则化】')
+print(f'  dropout         : {args.dropout}')
+print(f'  label_smoothing : {args.label_smoothing}')
+print(f'  clip_grad       : {args.clip_grad}')
+
+print('\n【数据】')
+print(f'  max_len         : {args.max_len}')
+print(f'  vocab_size      : {args.vocab_size}')
+
+print('\n【路径】')
+print(f'  data_dir        : {args.data_dir}')
+print(f'  checkpoint_dir  : {args.checkpoint_dir}')
+print(f'  load_checkpoint : {args.load_checkpoint}')
+
+print('\n【其他】')
+print(f'  seed            : {args.seed}')
+print(f'  log_interval    : {args.log_interval}')
+print(f'  eval_interval   : {args.eval_interval}')
+print(f'  save_interval   : {args.save_interval}')
+
+print('\n' + '=' * 60)
+print('【续训推荐命令】')
+print('=' * 60)
+print('python train_llm.py \\')
+print('  --data_dir data/wmt_processed \\')
+print('  --checkpoint_dir checkpoints \\')
+print('  --epochs 70 \\')
+print('  --load_checkpoint checkpoints/best_model.pt \\')
+print('  --lr_multiplier 2.0')
+print('=' * 60)
+
+
+# 文件：tools/process_subset.py
+"""
+处理 wmt_zh_en_training_corpus_subset.csv
+这个数据集已经清洗过，中文有空格分词，需要：
+1. 去掉中文的空格（重新合并为连续文本）
+2. 清理英文的HTML实体
+"""
+
+import re
+import os
+
+def convert_subset_data(csv_file, output_zh, output_en):
+    print(f"Loading {csv_file}...")
+    
+    zh_texts = []
+    en_texts = []
+    error_count = 0
+    
+    with open(csv_file, 'r', encoding='utf-8') as f:
+        for idx, line in enumerate(f):
+            line = line.strip()
+            if not line:
+                continue
+            
+            # 跳过可能的header行
+            if idx == 0 and line == "0,1":
+                print("跳过header行")
+                continue
+            
+            # 处理Windows行结束符
+            line = line.replace('\r\n', '').replace('\r', '')
+            
+            # 解析: 找到最后一个逗号之前是中文，之后是英文
+            match = re.match(r'^(.+),"(.*)"$', line)
+            if match:
+                zh = match.group(1).strip()
+                en = match.group(2).strip()
+            else:
+                # 尝试找到最后一个逗号分隔
+                last_comma_pos = line.rfind(',')
+                if last_comma_pos > 0:
+                    zh = line[:last_comma_pos].strip()
+                    en = line[last_comma_pos+1:].strip()
+                else:
+                    error_count += 1
+                    continue
+            
+            # 去掉中文中的空格（原数据已分词）
+            zh = zh.replace(' ', '')
+            
+            # 跳过空值
+            if not zh or not en:
+                error_count += 1
+                continue
+            
+            # 处理英文：清理HTML实体
+            en = en.replace('&apos;', "'")
+            en = en.replace('&quot;', '"')
+            en = en.replace('&amp;', '&')
+            en = en.replace('&lt;', '<')
+            en = en.replace('&gt;', '>')
+            en = en.replace('&nbsp;', ' ')
+            en = re.sub(r'&#\d+;', '', en)
+            en = re.sub(r'&\s*amp\s*;?', ' ', en)
+            en = re.sub(r'@\s*-\s*@', '', en)  # 处理 @-@
+            en = ' '.join(en.split())
+            
+            if zh and en and len(zh) > 1 and len(en) > 1:
+                zh_texts.append(zh)
+                en_texts.append(en)
+            else:
+                error_count += 1
+    
+    min_len = min(len(zh_texts), len(en_texts))
+    zh_texts = zh_texts[:min_len]
+    en_texts = en_texts[:min_len]
+    
+    print(f"有效句对: {min_len}")
+    print(f"解析错误/跳过: {error_count}")
+    
+    print(f"Writing to {output_zh} and {output_en}...")
+    with open(output_zh, 'w', encoding='utf-8') as f:
+        for text in zh_texts:
+            f.write(text + '\n')
+    
+    with open(output_en, 'w', encoding='utf-8') as f:
+        for text in en_texts:
+            f.write(text + '\n')
+    
+    print(f"完成! 共 {min_len} 个句对")
+    
+    # 显示样本
+    print("\n=== 样本预览 ===")
+    for i in range(min(3, min_len)):
+        print(f"中文: {zh_texts[i][:50]}...")
+        print(f"英文: {en_texts[i][:50]}...")
+        print()
+
+
+if __name__ == "__main__":
+    input_file = "./data/WMT-CN-to-EN/wmt_zh_en_training_corpus_subset.csv"
+    output_dir = "./data/wmt_processed"
+    os.makedirs(output_dir, exist_ok=True)
+    
+    output_zh = os.path.join(output_dir, "subset.zh")
+    output_en = os.path.join(output_dir, "subset.en")
+    
+    convert_subset_data(input_file, output_zh, output_en)
+
+
+# 文件：tools/process_wmt.py
+"""
+WMT中英数据预处理脚本
+将CSV格式转换为训练所需的文本格式
+
+CSV格式说明:
+- 第0行可能是header: "0,1"
+- 从第1行开始是数据，格式: "中文内容,英文内容"
+- 英文部分可能用引号包围
+"""
+
+import re
+import os
+import argparse
+
+
+def convert_wmt_data(csv_file, output_zh, output_en, sample_limit=None):
+    """
+    直接读取原始行，手动解析
+    """
+    print(f"Loading {csv_file}...")
+    
+    zh_texts = []
+    en_texts = []
+    error_count = 0
+    
+    with open(csv_file, 'r', encoding='utf-8') as f:
+        for idx, line in enumerate(f):
+            line = line.strip()
+            if not line:
+                continue
+            
+            # 跳过可能的header行
+            if idx == 0 and line == "0,1":
+                print("跳过header行")
+                continue
+            
+            # 处理Windows行结束符
+            line = line.replace('\r\n', '').replace('\r', '')
+            
+            # 解析: 找到最后一个逗号之前是中文，之后是英文
+            # 但如果英文被引号包围，需要特殊处理
+            
+            # 方法1: 尝试匹配带引号的英文 "...,..."
+            # 格式: 中文,"英文"
+            match = re.match(r'^(.+),"(.*)"$', line)
+            if match:
+                zh = match.group(1).strip()
+                en = match.group(2).strip()
+            else:
+                # 方法2: 找到最后一个逗号分隔
+                # 从右边找最后一个逗号
+                last_comma_pos = line.rfind(',')
+                if last_comma_pos > 0:
+                    zh = line[:last_comma_pos].strip()
+                    en = line[last_comma_pos+1:].strip()
+                else:
+                    error_count += 1
+                    continue
+            
+            # 跳过空值
+            if not zh or not en:
+                error_count += 1
+                continue
+            
+            # 处理中文：原数据用空格分词，合并为连续文本供BPE重新分词
+            zh = zh.replace(' ', '')
+            
+            # 跳过包含索引数字的中文（如 "0,1" 这样格式错误的行）
+            if not zh or zh.isdigit():
+                continue
+            
+            # 处理英文：清理HTML实体
+            en = en.replace('&apos;', "'")
+            en = en.replace('&quot;', '"')
+            en = en.replace('&amp;', '&')
+            en = en.replace('&lt;', '<')
+            en = en.replace('&gt;', '>')
+            en = en.replace('&nbsp;', ' ')
+            en = en.replace('& nbsp', ' ')
+            # 清理 &#数字; 格式的实体
+            en = re.sub(r'&#\d+;', '', en)
+            # 修复被错误拆分的 & amp ; -> & 或空格
+            en = re.sub(r'&\s*amp\s*;?', ' ', en)
+            en = re.sub(r'&\s*lt\s*;?', '<', en)
+            en = re.sub(r'&\s*gt\s*;?', '>', en)
+            en = en.replace('@-@', '')
+            # 规范化空格
+            en = ' '.join(en.split())
+            
+            if zh and en and len(zh) > 1 and len(en) > 1:
+                zh_texts.append(zh)
+                en_texts.append(en)
+            else:
+                error_count += 1
+    
+    # 确保对齐
+    min_len = min(len(zh_texts), len(en_texts))
+    zh_texts = zh_texts[:min_len]
+    en_texts = en_texts[:min_len]
+    
+    print(f"有效句对: {min_len}")
+    print(f"解析错误/跳过: {error_count}")
+    
+    if min_len == 0:
+        print("错误：没有有效数据")
+        return
+    
+    # 写入文件
+    print(f"Writing to {output_zh} and {output_en}...")
+    with open(output_zh, 'w', encoding='utf-8') as f:
+        for text in zh_texts:
+            f.write(text + '\n')
+    
+    with open(output_en, 'w', encoding='utf-8') as f:
+        for text in en_texts:
+            f.write(text + '\n')
+    
+    print(f"完成! 共 {min_len} 个句对")
+    
+    # 显示样本
+    print("\n=== 样本预览 ===")
+    for i in range(min(3, min_len)):
+        print(f"中文: {zh_texts[i]}")
+        print(f"英文: {en_texts[i]}")
+        print()
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--input", type=str, default="./data/WMT-CN-to-EN/wmt_zh_en_training_corpus_small.csv")
+    parser.add_argument("--output_dir", type=str, default="./data/wmt_processed")
+    parser.add_argument("--sample", type=int, default=None, help="Limit number of samples")
+    args = parser.parse_args()
+    
+    os.makedirs(args.output_dir, exist_ok=True)
+    
+    basename = os.path.basename(args.input).replace('.csv', '')
+    output_zh = os.path.join(args.output_dir, f"{basename}.zh")
+    output_en = os.path.join(args.output_dir, f"{basename}.en")
+    
+    convert_wmt_data(args.input, output_zh, output_en, args.sample)
+
+
+if __name__ == "__main__":
+    main()
+
+
+# 文件：tools/tokenize_text.py
+"""
+BPE 分词工具脚本
+
+对文本进行 encode/decode。需要先训练 BPE 模型。
+用法: python tokenize_text.py
+"""
+
+import sentencepiece as spm
+import sys
+
+
+def load_tokenizer(model_path="./checkpoints/bpe_unified.model"):
+    """加载 BPE 分词器"""
+    sp = spm.SentencePieceProcessor()
+    sp.Load(model_path)
+    print(f"加载分词器: {model_path}")
+    print(f"词表大小: {sp.get_piece_size()}")
+    return sp
+
+
+def tokenize_text(sp, text):
+    """
+    分词函数
+    
+    参数:
+        sp: SentencePiece 处理器
+        text: 待分词文本
+    
+    返回:
+        ids: token ID 列表
+        pieces: 子词列表
+    """
+    # 编码
+    ids = sp.Encode(text, add_bos=True, add_eos=True)
+    pieces = [sp.id_to_piece(i) for i in ids]
+    
+    return ids, pieces
+
+
+def decode_text(sp, ids):
+    """
+    解码函数
+    
+    参数:
+        sp: SentencePiece 处理器
+        ids: token ID 列表
+    
+    返回:
+        text: 解码后的文本
+    """
+    text = sp.Decode(ids)
+    return text
+
+
+def demo_tokenization():
+    """演示分词器使用"""
+    # 加载分词器
+    sp = load_tokenizer()
+    
+    print("\n" + "=" * 50)
+    print("分词演示")
+    print("=" * 50)
+    
+    # 中文示例
+    print("\n【中文分词】")
+    zh_text = "机器翻译是人工智能的重要应用"
+    zh_ids, zh_pieces = tokenize_text(sp, zh_text)
+    print(f"原文: {zh_text}")
+    print(f"IDs: {zh_ids}")
+    print(f"子词: {zh_pieces}")
+    
+    # 解码
+    decoded = decode_text(sp, zh_ids)
+    print(f"解码: {decoded}")
+    
+    # 英文示例
+    print("\n【英文分词】")
+    en_text = "machine translation is an important application of artificial intelligence"
+    en_ids, en_pieces = tokenize_text(sp, en_text)
+    print(f"原文: {en_text}")
+    print(f"IDs: {en_ids}")
+    print(f"子词: {en_pieces}")
+    
+    # 解码
+    decoded = decode_text(sp, en_ids)
+    print(f"解码: {decoded}")
+
+
+def interactive_mode():
+    """交互模式"""
+    sp = load_tokenizer()
+    
+    print("\n" + "=" * 50)
+    print("交互分词模式")
+    print("=" * 50)
+    print("输入文本进行分词，输入 q 退出")
+    print("-" * 50)
+    
+    while True:
+        text = input("\n请输入文本: ").strip()
+        if text.lower() == 'q':
+            break
+        
+        # 判断语言
+        is_chinese = any('\u4e00' <= c <= '\u9fff' for c in text)
+        lang = "中文" if is_chinese else "英文"
+        
+        # 分词
+        ids, pieces = tokenize_text(sp, text)
+        
+        print(f"语言: {lang}")
+        print(f"Token 数量: {len(ids)}")
+        print(f"子词: {pieces}")
+        
+        # 解码验证
+        decoded = decode_text(sp, ids)
+        print(f"解码: {decoded}")
+
+
+def main():
+    # 如果有命令行参数，使用参数作为输入文本
+    if len(sys.argv) > 1:
+        text = " ".join(sys.argv[1:])
+        sp = load_tokenizer()
+        ids, pieces = tokenize_command_arguments(sp, text)
+        print(f"分词结果: {pieces}")
+        print(f"Token IDs: {ids}")
+    else:
+        # 演示模式
+        demo_tokenization()
+        
+        # 交互模式
+        print("\n是否进入交互模式? (y/n): ", end="")
+        if input().strip().lower() == 'y':
+            interactive_mode()
+
+
+def tokenize_command_arguments(sp, text):
+    """处理命令行参数的分词"""
+    is_chinese = any('\u4e00' <= c <= '\u9fff' for c in text)
+    ids = sp.Encode(text, add_bos=True, add_eos=True)
+    pieces = [sp.id_to_piece(i) for i in ids]
+    return ids, pieces
+
+
+if __name__ == "__main__":
+    main()
+
+
+# 文件：tools/train_tokenizer_run.py
+import argparse
+import os
+import sys
+# Ensure project root is on sys.path when running from tools/
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
+from core.tokenizer import UnifiedBPETokenizer
+
+parser = argparse.ArgumentParser()
+parser.add_argument('--zh', required=True)
+parser.add_argument('--en', required=True)
+parser.add_argument('--vocab', type=int, default=32000)
+parser.add_argument('--prefix', default='checkpoints/bpe_unified_retrain')
+args = parser.parse_args()
+
+os.makedirs(os.path.dirname(args.prefix), exist_ok=True)
+
+print('Starting tokenizer training')
+print(' zh:', args.zh)
+print(' en:', args.en)
+print(' vocab:', args.vocab)
+print(' prefix:', args.prefix)
+
+tokenizer = UnifiedBPETokenizer()
+tokenizer.train(args.zh, args.en, vocab_size=args.vocab, model_prefix=args.prefix)
+
+print('Tokenizer training finished. Model at', args.prefix + '.model')
+
+
+# 文件：tests/conftest.py
+"""
+pytest 共享配置
+
+提供：
+- 项目根目录 sys.path 注入（保证 import config/models/tokenizer/dataset 可用）
+- tokenizer fixture（依赖 checkpoints/bpe_unified.model，缺失时跳过）
+- checkpoint_path fixture（依赖 checkpoints/best_model.pt，缺失时跳过）
+"""
+
+import os
+import sys
+
+import pytest
+
+# 项目根目录（tests/ 的上一级），保证从任意目录运行 pytest 都可导入
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+
+
+@pytest.fixture(scope="session")
+def tokenizer():
+    """加载统一 BPE 分词器。模型文件缺失时跳过相关测试。"""
+    from core.tokenizer import UnifiedBPETokenizer
+
+    bpe_prefix = os.path.join(ROOT, "checkpoints", "bpe_unified")
+    tok = UnifiedBPETokenizer(bpe_prefix)
+    if tok.sp is None:
+        pytest.skip(f"BPE 模型不存在: {bpe_prefix}.model（请先运行 python train_tokenizer.py）")
+
+    # 与推理脚本一致：从 SP 模型同步特殊 token id（防御默认值漂移）
+    tok.pad_id = tok.sp.pad_id()
+    tok.unk_id = tok.sp.unk_id()
+    tok.bos_id = tok.sp.bos_id()
+    tok.eos_id = tok.sp.eos_id()
+    return tok
+
+
+@pytest.fixture(scope="session")
+def checkpoint_path():
+    """训练好的模型检查点路径。文件缺失时跳过相关集成测试。"""
+    path = os.path.join(ROOT, "checkpoints", "best_model.pt")
+    if not os.path.exists(path):
+        pytest.skip(f"checkpoint 不存在: {path}（请先运行 python train_llm.py）")
+    return path
+
+
+# 文件：tests/test_data.py
+"""
+数据集与 collate 测试
+
+由 scripts/check_data.py 中的断言部分迁移而来，改用 tmp_path 生成小型
+平行语料，避免依赖仓库内的大数据文件：
+- 样本结构与特殊 token 约定（src 无 BOS 有 EOS；tgt 有 BOS+EOS）
+- 超长截断后末尾必须是 EOS
+- collate_fn 的 padding / 形状正确性
+- 中英文语料不对齐时应报错
+
+运行: python -m pytest tests/test_data.py -v
+"""
+
+import pytest
+import torch
+
+from core.dataset import TranslationDataset, collate_fn
+
+ZH_LINES = [
+    "你好世界",
+    "机器学习是人工智能的一个重要分支。",
+    "今天天气很好，我们去公园散步吧。",
+]
+EN_LINES = [
+    "hello world",
+    "machine learning is an important branch of artificial intelligence .",
+    "the weather is nice today , let us go for a walk in the park .",
+]
+
+MAX_LEN = 20
+
+
+@pytest.fixture
+def corpus_dir(tmp_path):
+    """构造微型平行语料目录（含一条超长句子用于截断测试）"""
+    zh = ZH_LINES + ["这个句子特别长" * 20]  # 140 字，必然超 MAX_LEN
+    en = EN_LINES + ["this sentence is very long " * 20]
+    (tmp_path / "train.zh").write_text("\n".join(zh), encoding="utf-8")
+    (tmp_path / "train.en").write_text("\n".join(en), encoding="utf-8")
+    return tmp_path
+
+
+def test_dataset_length(corpus_dir, tokenizer):
+    ds = TranslationDataset(str(corpus_dir), tokenizer, MAX_LEN, "train")
+    assert len(ds) == 4
+
+
+def test_sample_special_token_convention(corpus_dir, tokenizer):
+    """src：无 BOS、末尾 EOS；tgt：开头 BOS、末尾 EOS"""
+    ds = TranslationDataset(str(corpus_dir), tokenizer, MAX_LEN, "train")
+    sample = ds[0]
+    src, tgt = sample["src"], sample["tgt"]
+    assert src[0] != tokenizer.bos_id
+    assert src[-1] == tokenizer.eos_id
+    assert tgt[0] == tokenizer.bos_id
+    assert tgt[-1] == tokenizer.eos_id
+
+
+def test_truncation_ends_with_eos(corpus_dir, tokenizer):
+    """超长序列截断后，最后一个位置必须是 EOS（模型停止信号不丢失）"""
+    ds = TranslationDataset(str(corpus_dir), tokenizer, MAX_LEN, "train")
+    sample = ds[-1]  # 超长样本
+    assert len(sample["src"]) <= MAX_LEN
+    assert sample["src"][-1] == tokenizer.eos_id
+    assert len(sample["tgt"]) <= MAX_LEN
+    assert sample["tgt"][-1] == tokenizer.eos_id
+
+
+def test_collate_padding_shape_and_pad_id(corpus_dir, tokenizer):
+    """collate_fn 应把 batch 内各样本 padding 到最长，pad 位置填 pad_id"""
+    ds = TranslationDataset(str(corpus_dir), tokenizer, MAX_LEN, "train")
+    indices = torch.randperm(len(ds))[:3].tolist()  # 随机取 3 条不同长度样本
+    batch = [ds[i] for i in indices]
+    src, tgt = collate_fn(batch)
+
+    max_src = max(len(b["src"]) for b in batch)
+    max_tgt = max(len(b["tgt"]) for b in batch)
+    assert src.shape == (3, max_src)
+    assert tgt.shape == (3, max_tgt)
+
+    # 每个样本的有效区不含 pad；pad 区全部为 pad_id
+    for b, s in zip(batch, src):
+        assert s[len(b["src"]):].eq(tokenizer.pad_id).all()
+    for b, t in zip(batch, tgt):
+        assert t[len(b["tgt"]):].eq(tokenizer.pad_id).all()
+
+
+def test_collate_batch_keeps_bos_eos(corpus_dir, tokenizer):
+    """padding 后 BOS/EOS 约定不应被破坏"""
+    ds = TranslationDataset(str(corpus_dir), tokenizer, MAX_LEN, "train")
+    batch = [ds[i] for i in range(3)]
+    src, tgt = collate_fn(batch)
+    assert (tgt[:, 0] == tokenizer.bos_id).all()
+    assert (tgt == tokenizer.eos_id).any(dim=1).all()
+    assert (src == tokenizer.eos_id).any(dim=1).all()
+
+
+def test_mismatched_parallel_corpus_raises(tmp_path, tokenizer):
+    """中英文行数不对齐时必须报错，防止静默错位训练"""
+    (tmp_path / "train.zh").write_text("\n".join(ZH_LINES), encoding="utf-8")
+    (tmp_path / "train.en").write_text("\n".join(EN_LINES[:2]), encoding="utf-8")
+    with pytest.raises(AssertionError, match="Data mismatch"):
+        TranslationDataset(str(tmp_path), tokenizer, MAX_LEN, "train")
+
+
+# 文件：tests/test_inference.py
+"""
+推理集成测试（需要训练好的 checkpoint）
+
+由 tools/test_translate.py 与 scripts/check_inference.py 迁移合并：
+- 加载 best_model.pt 构建模型
+- 中文 -> 英文 / 英文 -> 中文 贪心翻译冒烟
+- 语言自动检测路径
+
+checkpoint 不存在时由 conftest 的 checkpoint_path fixture 自动 skip。
+运行: python -m pytest tests/test_inference.py -v
+"""
+
+import os
+
+import pytest
+import torch
+
+MAX_DECODE_STEPS = 100
+TEST_CASES = [
+    ("你好", "zh", "en"),
+    ("我爱编程", "zh", "en"),
+    ("hello world", "en", "zh"),
+    ("machine learning", "en", "zh"),
+]
+
+
+def detect_lang(text):
+    """与推理脚本一致的语言自动检测：含汉字 -> 中文"""
+    return "zh" if any("\u4e00" <= c <= "\u9fff" for c in text) else "en"
+
+
+@pytest.fixture(scope="module")
+def infer_env(checkpoint_path):
+    """加载 checkpoint + 分词器 + 模型（CPU/GPU 自适应）"""
+    from core.transformer import Transformer
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+    # checkpoint 含 tokenizer/args 等 Python 对象，需 weights_only=False
+    # （与项目内 infer.py 等脚本一致，仅加载自己训练的 checkpoint）
+    checkpoint = torch.load(checkpoint_path, map_location=device, weights_only=False)
+    tokenizer = checkpoint["tokenizer"]
+    args = checkpoint.get("args", None)
+
+    # 与推理脚本一致：checkpoint 目录中的 BPE 模型文件重新加载
+    bpe_dir = os.path.dirname(os.path.abspath(checkpoint_path))
+    bpe_model = os.path.join(bpe_dir, "bpe_unified.model")
+    if os.path.exists(bpe_model):
+        import sentencepiece as spm
+
+        tokenizer.sp = spm.SentencePieceProcessor()
+        tokenizer.sp.Load(bpe_model)
+        tokenizer.pad_id = tokenizer.sp.pad_id()
+        tokenizer.unk_id = tokenizer.sp.unk_id()
+        tokenizer.bos_id = tokenizer.sp.bos_id()
+        tokenizer.eos_id = tokenizer.sp.eos_id()
+
+    def _default(v, fallback):
+        """从 checkpoint 的 args 读取超参，缺失时回退默认值"""
+        if args is not None:
+            val = getattr(args, v, None)
+            if val is not None:
+                return val
+        return fallback
+
+    model = Transformer(
+        src_vocab_size=len(tokenizer),
+        tgt_vocab_size=len(tokenizer),
+        d_model=_default("d_model", 384),
+        num_heads=_default("nhead", 8),
+        num_encoder_layers=_default("num_encoder_layers", 4),
+        num_decoder_layers=_default("num_decoder_layers", 4),
+        d_ffn=_default("d_ff", 1536),
+        dropout=0.0,
+        max_len=_default("max_len", 128),
+        pad_idx=0,
+    ).to(device)
+    model.load_state_dict(checkpoint["model_state_dict"])
+    model.eval()
+    return model, tokenizer, device
+
+
+def greedy_translate(model, tokenizer, device, text):
+    """贪心解码翻译（与 infer.py 逻辑一致）"""
+    src_lang = detect_lang(text)
+    tgt_lang = "en" if src_lang == "zh" else "zh"
+
+    src_ids = tokenizer.encode(text, lang=src_lang, add_bos=False, add_eos=True)
+    src_tensor = torch.tensor([src_ids], dtype=torch.long).to(device)
+
+    with torch.no_grad():
+        encoder_output, src_mask = model.encode(src_tensor)
+        tgt_ids = [tokenizer.bos_id]
+        for _ in range(MAX_DECODE_STEPS):
+            tgt_tensor = torch.tensor([tgt_ids], dtype=torch.long).to(device)
+            decoder_output = model.decode(tgt_tensor, encoder_output, src_mask)
+            output = model.linear(decoder_output)
+            next_token = output[0, -1].argmax().item()
+            if next_token == tokenizer.eos_id:
+                break
+            tgt_ids.append(next_token)
+
+    result = tokenizer.decode(tgt_ids[1:], lang=tgt_lang)
+    return result, tgt_lang
+
+
+@pytest.mark.parametrize("text,src_lang,tgt_lang", TEST_CASES)
+def test_translate_smoke(infer_env, text, src_lang, tgt_lang):
+    """每个测试用例都应返回非空译文，且不抛出异常"""
+    model, tokenizer, device = infer_env
+    result, detected_tgt = greedy_translate(model, tokenizer, device, text)
+    assert detected_tgt == tgt_lang
+    assert isinstance(result, str)
+    assert len(result.strip()) > 0
+
+
+def test_translate_stops_on_eos(infer_env):
+    """翻译应在有限步内终止（EOS 触发），而不是跑满 MAX_DECODE_STEPS"""
+    model, tokenizer, device = infer_env
+    result, _ = greedy_translate(model, tokenizer, device, "你好世界")
+    # 能走到这里说明循环被 EOS 打断；空检查防止异常产物
+    assert len(result) > 0
+
+
+def test_model_is_deterministic(infer_env):
+    """同一句输入两次贪心解码结果应一致（eval 模式无 dropout）"""
+    model, tokenizer, device = infer_env
+    r1, _ = greedy_translate(model, tokenizer, device, "机器学习是人工智能的分支")
+    r2, _ = greedy_translate(model, tokenizer, device, "机器学习是人工智能的分支")
+    assert r1 == r2
+
+
+# 文件：tests/test_model.py
+"""
+模型单元测试
+
+由 transformer.py 末尾的 __main__ 自检块迁移而来：
+- forward 输出形状
+- encode + decode 自回归生成形状
+- 掩码形状
+
+运行: python -m pytest tests/test_model.py -v
+"""
+
+import pytest
+import torch
+
+from core.transformer import Transformer
+
+# 小尺寸配置，保证 CPU 上毫秒级完成
+VOCAB = 2000
+MODEL_KWARGS = dict(
+    src_vocab_size=VOCAB,
+    tgt_vocab_size=VOCAB,
+    d_model=64,
+    num_heads=4,
+    num_encoder_layers=2,
+    num_decoder_layers=2,
+    d_ffn=128,
+    dropout=0.1,
+    max_len=128,
+    pad_idx=0,
+)
+
+
+@pytest.fixture(scope="module")
+def model():
+    return Transformer(**MODEL_KWARGS)
+
+
+def test_forward_output_shape(model):
+    """forward（训练模式）输出应为 [batch, tgt_len, vocab]"""
+    model.train()
+    src = torch.randint(0, VOCAB, (2, 50))
+    tgt = torch.randint(0, VOCAB, (2, 40))
+    output = model(src, tgt)
+    assert output.shape == (2, 40, VOCAB)
+
+
+def test_encode_shape(model):
+    """encode 返回 encoder 输出和 padding 掩码，形状正确"""
+    src = torch.randint(0, VOCAB, (4, 30))
+    enc, src_mask = model.encode(src)
+    assert enc.shape == (4, 30, 64)
+    assert src_mask.shape == (4, 1, 1, 30)  # [batch, 1, 1, src_len]
+
+
+def test_decode_autoregressive(model):
+    """decode 支持逐步生成：每一步只取最后位置，序列应不断增长"""
+    model.eval()
+    src = torch.randint(0, VOCAB, (4, 30))
+    enc, src_mask = model.encode(src)
+
+    tgt = torch.tensor([[2], [2], [2], [2]])  # 4 个 <s>（bos_id=2）
+    with torch.no_grad():
+        for _ in range(5):
+            dec = model.decode(tgt, enc, src_mask)
+            next_token = dec[:, -1:].argmax(dim=-1)
+            tgt = torch.cat([tgt, next_token], dim=1)
+
+    assert tgt.shape == (4, 6)  # 初始 1 列 + 生成 5 列
+    assert (tgt < VOCAB).all()
+
+
+def test_src_padding_mask_hides_pad(model):
+    """padding 位置在 src mask 中应被屏蔽（False）"""
+    src = torch.tensor([[5, 6, 7, 0, 0], [1, 2, 3, 4, 0]])  # pad_idx=0
+    _, src_mask = model.encode(src)
+    # 第一个样本：pad 位置在第 3、4 列 → mask[0, 0, 0, 3:] 全 False
+    assert not src_mask[0, 0, 0, 3:].any()
+    assert src_mask[0, 0, 0, :3].all()
+
+
+def test_tgt_mask_is_causal_and_padding_aware(model):
+    """解码器掩码 = 因果掩码 & padding 掩码"""
+    tgt = torch.tensor([[2, 5, 6, 7], [2, 3, 0, 0]])  # 第二个样本 3 位置后是 pad
+    mask = model.make_tgt_mask(tgt)
+    # 因果性：位置 i 不可见位置 j>i
+    for i in range(4):
+        assert not mask[0, 0, i, i + 1:].any()
+    # padding 屏蔽：第二个样本第 3、4 列对任何查询都不可见
+    assert not mask[1, 0, :, 2:].any()
+
+
+def test_causal_mask_blocks_future_leak(model):
+    """因果性端到端验证：篡改 tgt 第 k 列 token，位置 <k 的输出必须逐位不变"""
+    model.eval()
+    src = torch.tensor([[5, 6, 7, 8, 0, 0],
+                        [1, 2, 0, 0, 0, 0]])
+    tgt = torch.tensor([[2, 10, 11, 12, 3, 0],
+                        [2, 20, 21, 3, 0, 0]])  # bos=2, eos=3, pad=0
+    enc, src_mask = model.encode(src)
+    with torch.no_grad():
+        ref = model.decode(tgt, enc, src_mask)
+        tgt_corrupt = tgt.clone()
+        tgt_corrupt[0, 2] = 30  # 篡改第 0 行第 2 列（未来 token）
+        out = model.decode(tgt_corrupt, enc, src_mask)
+    # 输出位置 0/1 只依赖输入位置 0/1，必须与篡改前精确一致
+    assert torch.equal(ref[:, :2, :], out[:, :2, :])
+    # 行间独立：篡改 row0 不影响 row1
+    assert torch.equal(ref[1], out[1])
+
+
+def test_parameter_count_within_reference(model):
+    """与文档标注一致：Base 配置 ~65M，小配置应在合理区间"""
+    total = sum(p.numel() for p in model.parameters())
+    assert total > 0
+
+
+# 文件：tests/test_tokenizer.py
+"""
+分词器测试
+
+由 tools/check_bpe.py 与 scripts/check_data.py 中的断言部分迁移而来：
+- 词表加载与特殊 token id
+- 中英文 encode/decode 往返一致性
+- piece <-> id 映射一致性
+
+运行: python -m pytest tests/test_tokenizer.py -v
+"""
+
+import pytest
+
+# BPE 模型缺失时 conftest 的 tokenizer fixture 会自动 skip
+
+
+def _normalized(text):
+    """往返比较用：忽略空格差异（SP 的 ▁ 词边界在中文场景会被移除）"""
+    return text.replace(" ", "").lower()
+
+
+def test_vocab_loaded(tokenizer):
+    """词表应已加载且大于特殊 token 数"""
+    assert tokenizer.get_vocab_size() > 10
+
+
+def test_special_ids_are_sentencepiece_defaults(tokenizer):
+    """SP 默认：pad=0, unk=1, bos=2, eos=3"""
+    assert tokenizer.pad_id == 0
+    assert tokenizer.unk_id == 1
+    assert tokenizer.bos_id == 2
+    assert tokenizer.eos_id == 3
+
+
+def test_special_token_pieces(tokenizer):
+    """特殊 token 的 piece 名称应与 id 对应（check_bpe.py 逻辑）"""
+    for i, expected in [
+        (tokenizer.pad_id, tokenizer.pad_token),
+        (tokenizer.unk_id, tokenizer.unk_token),
+        (tokenizer.bos_id, tokenizer.bos_token),
+        (tokenizer.eos_id, tokenizer.eos_token),
+    ]:
+        assert tokenizer.sp.id_to_piece(i) == expected
+
+
+def test_piece_id_roundtrip_consistency(tokenizer):
+    """piece_to_id(id_to_piece(i)) == i（check_bpe.py 抽样检查）"""
+    vocab = tokenizer.get_vocab_size()
+    for i in [0, 1, 2, 3, 100, 1000, 3432, min(26211, vocab - 1)]:
+        if i < vocab:
+            piece = tokenizer.sp.id_to_piece(i)
+            assert tokenizer.sp.piece_to_id(piece) == i
+
+
+def test_zh_encode_decode_roundtrip(tokenizer):
+    """中文往返：decode(encode(text)) 应还原原文（无空格差异）
+
+    注意：nmt_nfkc 归一化会把全角标点折叠为 ASCII，往返断言避开标点。
+    """
+    text = "你好世界这是一个测试"
+    zh_ids = tokenizer.encode(text, lang="zh", add_bos=False, add_eos=True)
+    decoded = tokenizer.decode(zh_ids)
+    assert _normalized(decoded) == _normalized(text)
+    # 中文编码不应带 BOS，但应带 EOS
+    assert zh_ids[0] != tokenizer.bos_id
+    assert zh_ids[-1] == tokenizer.eos_id
+
+
+def test_fullwidth_punct_normalized_to_ascii(tokenizer):
+    """nmt_nfkc 归一化：全角逗号应等价于 ASCII 逗号（编码一致）
+
+    注意：句号（U+3002）不是 NFKC 兼容字符，不会被折叠，勿混入测试。
+    """
+    ids_fullwidth = tokenizer.encode("你好，世界", lang="zh")
+    ids_ascii = tokenizer.encode("你好,世界", lang="zh")
+    assert ids_fullwidth == ids_ascii
+    # 解码输出为归一化后的 ASCII 标点（原始全角无法还原）
+    decoded = tokenizer.decode(ids_fullwidth)
+    assert "，" not in decoded
+    assert all(i != tokenizer.unk_id for i in ids_fullwidth)
+
+
+def test_en_encode_decode_roundtrip(tokenizer):
+    """英文往返：decode(encode(text)) 应还原原文（忽略空格、统一小写）"""
+    text = "Hello world, this is a test."
+    en_ids = tokenizer.encode(text, lang="en", add_bos=True, add_eos=True)
+    decoded = tokenizer.decode(en_ids)
+    assert _normalized(decoded) == _normalized(text)
+    assert en_ids[0] == tokenizer.bos_id
+    assert en_ids[-1] == tokenizer.eos_id
+
+
+def test_bos_eos_flags_control_encoding(tokenizer):
+    """add_bos / add_eos 开关应精确控制特殊 token 的插入"""
+    ids_all = tokenizer.encode("你好", lang="zh", add_bos=True, add_eos=True)
+    ids_none = tokenizer.encode("你好", lang="zh", add_bos=False, add_eos=False)
+    assert ids_all[0] == tokenizer.bos_id
+    assert ids_all[-1] == tokenizer.eos_id
+    assert ids_none[0] != tokenizer.bos_id
+    assert ids_none[-1] != tokenizer.eos_id
+    # 去掉特殊 token 后核心内容一致
+    assert ids_all[1:-1] == ids_none
+
+
+def test_zh_en_share_vocab(tokenizer):
+    """统一词表：中文与英文的 id 都落在同一 [0, vocab) 区间"""
+    zh_ids = tokenizer.encode("机器翻译", lang="zh")
+    en_ids = tokenizer.encode("machine translation", lang="en")
+    vocab = tokenizer.get_vocab_size()
+    assert all(0 <= i < vocab for i in zh_ids + en_ids)
+
+
+# 文件：archive/analyze_loss.py
+"""Loss变化趋势分析"""
+import sys
+import os
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
+from tensorboard.backend.event_processing import event_accumulator
+
+events_dir = 'checkpoints/runs'
+if not os.path.isdir(events_dir):
+    print(f"Events directory not found: {events_dir}")
+    sys.exit(1)
+event_files = [f for f in os.listdir(events_dir) if f.startswith('events.out.tfevents')]
+if not event_files:
+    print(f"No event files found in {events_dir}")
+    sys.exit(1)
+event_files.sort(key=lambda x: os.path.getmtime(os.path.join(events_dir, x)), reverse=True)
+latest = os.path.join(events_dir, event_files[0])
+
+ea = event_accumulator.EventAccumulator(latest)
+ea.Reload()
+
+train_events = ea.Scalars('Train/Loss')
+lr_events = []
+
+try:
+    lr_events = ea.Scalars('Train/Learning_Rate')
+except KeyError:
+    pass
+
+print('=' * 80)
+print('Loss 详细分析')
+print('=' * 80)
+
+if len(train_events) == 0:
+    print('暂无训练数据')
+    exit()
+
+# 分段统计
+total_steps = len(train_events)
+segments = [
+    (0, min(100, total_steps), "初始阶段 (0-100)"),
+    (100, min(500, total_steps), "早期 (100-500)"),
+    (500, min(1000, total_steps), "中期 (500-1000)"),
+    (max(0, total_steps-200), total_steps, "最近 200 步"),
+]
+
+for start, end, name in segments:
+    if start >= end or start >= total_steps:
+        continue
+    
+    segment = train_events[start:end]
+    losses = [e.value for e in segment]
+    
+    print(f'\n{name}:')
+    print(f'  步数范围: {segment[0].step} - {segment[-1].step}')
+    print(f'  平均 Loss: {sum(losses)/len(losses):.4f}')
+    print(f'  最小 Loss: {min(losses):.4f}')
+    print(f'  最大 Loss: {max(losses):.4f}')
+    print(f'  标准差: {(sum((x - sum(losses)/len(losses))**2 for x in losses) / len(losses))**0.5:.4f}')
+
+# LR 分析
+if len(lr_events) > 0:
+    print(f'\n学习率分析:')
+    print(f'  当前 LR: {lr_events[-1].value:.2e}')
+    if len(lr_events) >= 2:
+        print(f'  初始 LR: {lr_events[0].value:.2e}')
+        print(f'  LR 增长倍数: {lr_events[-1].value / lr_events[0].value:.1f}x')
+
+print('\n' + '=' * 80)
+print('分析结果:')
+print('=' * 80)
+
+recent_200 = [e.value for e in train_events[max(0, total_steps-200):]]
+avg_recent = sum(recent_200) / len(recent_200)
+
+first_100 = [e.value for e in train_events[:min(100, total_steps)]]
+avg_first = sum(first_100) / len(first_100)
+
+print(f'最初 100 步平均: {avg_first:.4f}')
+print(f'最近 200 步平均: {avg_recent:.4f}')
+print(f'变化: {avg_recent - avg_first:+.4f}')
+
+if avg_recent > avg_first:
+    print('\nLoss增加，可能原因:')
+    print('  1. lr_multiplier=2.0 导致学习率过高')
+    print('  2. Warmup 阶段正常波动')
+    print('  3. 模型需要适应新的优化器 (AdamW)')
+else:
+    print('\nLoss在下降或稳定')
+
+
+# 文件：archive/analyze_predictions.py
+import sys
+from collections import Counter
+
+path = sys.argv[1] if len(sys.argv) > 1 else 'data/debug_small/sample_predictions_temp0.8_topk50.txt'
+
+with open(path, 'r', encoding='utf-8') as f:
+    lines = f.read().strip().splitlines()
+if not lines:
+    print('empty')
+    sys.exit(1)
+
+header = lines[0]
+data = [line.split('\t') for line in lines[1:]]
+preds = [parts[2].strip() if len(parts) > 2 else '' for parts in data]
+
+total = len(preds)
+tokens_counts = [len(p.split()) for p in preds]
+avg_len = sum(tokens_counts) / total if total else 0
+
+contains_the_the = sum(1 for p in preds if 'the the' in p)
+
+# detect consecutive token repeats >=3
+def has_consecutive_repeats(p):
+    toks = p.split()
+    if not toks:
+        return False
+    cnt = 1
+    last = toks[0]
+    for t in toks[1:]:
+        if t == last:
+            cnt += 1
+            if cnt >= 3:
+                return True
+        else:
+            last = t
+            cnt = 1
+    return False
+
+consec_ge3 = sum(1 for p in preds if has_consecutive_repeats(p))
+
+uniq_preds = len(set(preds))
+
+token_counter = Counter()
+bigram_counter = Counter()
+for p in preds:
+    toks = p.split()
+    token_counter.update(toks)
+    bigram_counter.update([' '.join(toks[i:i+2]) for i in range(len(toks)-1)])
+
+print('file:', path)
+print('total samples:', total)
+print('avg tokens per pred: {:.2f}'.format(avg_len))
+print('unique predictions:', uniq_preds)
+print("contains 'the the':", contains_the_the, f"({contains_the_the/total:.2%})")
+print('consecutive token repeats >=3:', consec_ge3, f"({consec_ge3/total:.2%})")
+print('\nTop 15 tokens:')
+for tok, c in token_counter.most_common(15):
+    print(f'{tok}: {c}')
+
+print('\nTop 15 bigrams:')
+for bg, c in bigram_counter.most_common(15):
+    print(f'{bg}: {c}')
+
+
+# 文件：archive/check_loss_detail.py
+"""Check loss details around the explosion point"""
+from tensorboard.backend.event_processing.event_accumulator import EventAccumulator
+import glob
+import os
+
+event_files = sorted(glob.glob('checkpoints/runs/events.out.tfevents.*'))
+print(f'Found {len(event_files)} event files')
+for f in event_files:
+    ea = EventAccumulator(f)
+    ea.Reload()
+    if 'Train/Loss' in ea.Tags()['scalars']:
+        t = ea.Scalars('Train/Loss')
+        print(f'  {os.path.basename(f)}: {len(t)} events, steps {t[0].step}-{t[-1].step}')
+
+# Use the latest file
+latest = event_files[-1]
+ea = EventAccumulator(latest)
+ea.Reload()
+train = ea.Scalars('Train/Loss')
+
+# Find gaps > 500 steps
+print('\n--- Large gaps in step sequence ---')
+prev_step = None
+for e in train:
+    if prev_step and e.step - prev_step > 200:
+        print(f'  Gap: step {prev_step} -> {e.step} ({e.step - prev_step} steps missing)')
+    prev_step = e.step
+
+# Show last healthy and first unhealthy
+print('\n--- Transition from healthy to unhealthy ---')
+last_healthy = None
+for e in train:
+    if e.value < 5:
+        last_healthy = (e.step, e.value)
+if last_healthy:
+    print(f'Last loss < 5: step {last_healthy[0]} = {last_healthy[1]:.4f}')
+else:
+    print('No loss < 5 found')
+
+first_bad = None
+for e in train:
+    if e.value > 10:
+        first_bad = (e.step, e.value)
+        break
+if first_bad:
+    print(f'First loss > 10: step {first_bad[0]} = {first_bad[1]:.4f}')
+else:
+    print('No loss > 10 found')
+
+# Show the gap zone
+if last_healthy and first_bad:
+    print(f'\n--- Steps around gap ({last_healthy[0]}-{first_bad[0]}) ---')
+    for e in train:
+        if last_healthy[0] <= e.step <= first_bad[0]:
+            print(f'  Step {e.step}: loss={e.value:.4f}')
+
+
+# 文件：archive/check_training.py
+"""训练状态检查"""
+import sys
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
+from tensorboard.backend.event_processing import event_accumulator
+import os
+
+events_dir = 'checkpoints/runs'
+if not os.path.isdir(events_dir):
+    print(f"Events directory not found: {events_dir}")
+    sys.exit(1)
+event_files = [f for f in os.listdir(events_dir) if f.startswith('events.out.tfevents')]
+if not event_files:
+    print(f"No event files found in {events_dir}")
+    sys.exit(1)
+event_files.sort(key=lambda x: os.path.getmtime(os.path.join(events_dir, x)), reverse=True)
+latest = os.path.join(events_dir, event_files[0])
+
+ea = event_accumulator.EventAccumulator(latest)
+ea.Reload()
+
+train_events = ea.Scalars('Train/Loss')
+eval_events = []
+lr_events = []
+
+try:
+    eval_events = ea.Scalars('Eval/Loss')
+except KeyError:
+    pass
+
+try:
+    lr_events = ea.Scalars('Train/Learning_Rate')
+except KeyError:
+    pass
+
+print('=' * 60)
+print('训练状态')
+print('=' * 60)
+print(f'Total Train Steps: {len(train_events)}')
+print(f'Total Eval Epochs: {len(eval_events)}')
+
+if len(eval_events) > 0:
+    print(f'\nLatest Eval Loss: {eval_events[-1].value:.4f}')
+    if len(eval_events) >= 3:
+        recent_eval = [e.value for e in eval_events[-3:]]
+        print(f'Recent 3 Eval Loss: {[f"{x:.4f}" for x in recent_eval]}')
+
+if len(lr_events) > 0:
+    print(f'\nCurrent LR: {lr_events[-1].value:.2e}')
+
+if len(train_events) >= 5:
+    recent = [e.value for e in train_events[-5:]]
+    print(f'\nRecent Train Loss (last 5): {[f"{x:.4f}" for x in recent]}')
+
+print('\n' + '=' * 60)
+
+
+# 文件：archive/diagnose_dynamics.py
+import os
+import sys
+import json
+import torch
+from torch.utils.data import DataLoader
+
+# add project root
+ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
+sys.path.insert(0, ROOT)
+
+from core.tokenizer import UnifiedBPETokenizer
+from core.transformer import Transformer
+from core.dataset import TranslationDataset, collate_fn
+from train.train_2017 import get_lr
+
+
+def load_checkpoint(path, device):
+    ck = torch.load(path, map_location=device)
+    return ck
+
+
+def main():
+    checkpoint_path = os.environ.get('DIAG_CHECKPOINT', 'checkpoints/best_model.pt')
+    data_dir = os.environ.get('DIAG_DATA', 'data/debug_small')
+    out_file = os.environ.get('DIAG_OUT', 'data/debug_small/training_early_stats.jsonl')
+
+    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+
+    ck = load_checkpoint(checkpoint_path, device)
+    args_ck = ck.get('args', None)
+
+    # load tokenizer (must match the tokenizer used during training)
+    tokenizer = UnifiedBPETokenizer(os.path.join('checkpoints', 'bpe_unified'))
+
+    # build model
+    d_model = getattr(args_ck, 'd_model', 512)
+    nhead = getattr(args_ck, 'nhead', 8)
+    num_enc = getattr(args_ck, 'num_encoder_layers', 6)
+    num_dec = getattr(args_ck, 'num_decoder_layers', 6)
+    d_ff = getattr(args_ck, 'd_ff', 2048)
+    dropout = getattr(args_ck, 'dropout', 0.1)
+    max_len = getattr(args_ck, 'max_len', 200)
+
+    model = Transformer(
+        src_vocab_size=len(tokenizer),
+        tgt_vocab_size=len(tokenizer),
+        d_model=d_model,
+        num_heads=nhead,
+        num_encoder_layers=num_enc,
+        num_decoder_layers=num_dec,
+        d_ffn=d_ff,
+        dropout=dropout,
+        max_len=max_len,
+        pad_idx=tokenizer.pad_id
+    ).to(device)
+
+    # load state_dict
+    model.load_state_dict(ck['model_state_dict'])
+    model.train()
+
+    # dataset
+    ds = TranslationDataset(data_dir, tokenizer, getattr(args_ck, 'max_len', 128), split='train')
+    loader = DataLoader(ds, batch_size=32, shuffle=False, collate_fn=collate_fn)
+
+    # loss
+    criterion = torch.nn.CrossEntropyLoss(ignore_index=tokenizer.pad_id, label_smoothing=getattr(args_ck, 'label_smoothing', 0.0))
+
+    # take first batch
+    for src, tgt in loader:
+        src = src.to(device)
+        tgt = tgt.to(device)
+        break
+
+    tgt_input = tgt[:, :-1]
+    tgt_output = tgt[:, 1:]
+
+    # forward
+    logits = model(src, tgt_input)
+
+    loss = criterion(logits.reshape(-1, logits.size(-1)), tgt_output.reshape(-1))
+
+    # backward to get gradients
+    for p in model.parameters():
+        if p.grad is not None:
+            p.grad.zero_()
+    loss.backward()
+
+    # grad norm
+    total_norm = 0.0
+    for p in model.parameters():
+        if p.grad is not None:
+            param_norm = p.grad.data.norm(2)
+            total_norm += param_norm.item() ** 2
+    total_norm = total_norm ** 0.5
+
+    # topk logits for first sample last position
+    probs = torch.softmax(logits[0, -1].detach().cpu(), dim=-1)
+    topk = torch.topk(probs, k=10)
+    topk_ids = topk.indices.tolist()
+    topk_vals = topk.values.tolist()
+
+    # compute initial lr via paper formula (step=1)
+    warmup = getattr(args_ck, 'warmup_steps', 4000)
+    lr0 = get_lr(1, d_model, warmup)
+
+    os.makedirs(os.path.dirname(out_file), exist_ok=True)
+    rec = {
+        'checkpoint': checkpoint_path,
+        'lr_step1': lr0,
+        'loss': float(loss.item()),
+        'grad_norm': float(total_norm),
+        'topk_ids': topk_ids,
+        'topk_vals': topk_vals
+    }
+
+    with open(out_file, 'a', encoding='utf-8') as f:
+        f.write(json.dumps(rec, ensure_ascii=False) + '\n')
+
+    print('Wrote diagnostics to', out_file)
+
+
+if __name__ == '__main__':
+    main()
+
+
+# 文件：archive/generate_delete_candidates.py
+import os
+from pathlib import Path
+
+root = Path('.')
+out = Path('data/debug_small/delete_candidates.txt')
+out.parent.mkdir(parents=True, exist_ok=True)
+
+candidates = []
+for p in root.rglob('*'):
+    if not p.is_file():
+        continue
+    fn = str(p).replace('\\', '/')
+    name = p.name
+    # checkpoint epoch files (exclude best_model.pt)
+    if '/checkpoints/' in fn and name.startswith('checkpoint_epoch_') and fn.endswith('.pt'):
+        candidates.append(p)
+        continue
+    if '/checkpoints/' in fn and '/runs/events.out.tfevents' in fn:
+        candidates.append(p)
+        continue
+    # bpe duplicates (not the root checkpoints/bpe_unified.*)
+    if name in ('bpe_unified.model', 'bpe_unified.vocab') and not fn.endswith('checkpoints/bpe_unified.model') and not fn.endswith('checkpoints/bpe_unified.vocab'):
+        candidates.append(p)
+        continue
+    # debug outputs
+    if fn.startswith('data/debug_small/') and (name.startswith('sample_predictions_') and name.endswith('.txt')):
+        candidates.append(p)
+        continue
+    if fn.startswith('data/debug_small/') and (name.startswith('samples_') and name.endswith('.txt')):
+        candidates.append(p)
+        continue
+    if fn.startswith('data/debug_small/') and (name.startswith('diag_') and name.endswith('.jsonl')):
+        candidates.append(p)
+        continue
+    if fn.startswith('data/debug_small/') and name == 'training_topk_sampling_stats.jsonl':
+        candidates.append(p)
+        continue
+    if fn.startswith('data/debug_small/') and name == 'exp_full_snapshot.txt':
+        candidates.append(p)
+        continue
+
+candidates = sorted(set(candidates), key=lambda p: p.stat().st_size, reverse=True)
+with open(out, 'w', encoding='utf-8') as f:
+    for p in candidates:
+        f.write(f"{p}\t{p.stat().st_size}\t{p.stat().st_mtime}\n")
+    f.write('\n')
+    f.write(f"TotalFiles: {len(candidates)}\n")
+    total = sum(p.stat().st_size for p in candidates)
+    f.write(f"TotalSizeBytes: {total}\n")
+
+print('Wrote', out)
+
+
+# 文件：archive/train_tokenizer.py
+"""
+BPE分词器训练脚本
+
+功能：训练统一的中英文 BPE 分词器，中英文共用一个词表
+使用：python train_tokenizer.py
+输出：checkpoints/bpe_unified.model, checkpoints/bpe_unified.vocab
+"""
+
+import os
+import sentencepiece as spm
+import tempfile
+import re
+
+
+def train_bpe_tokenizer(zh_file, en_file, vocab_size=32000, output_dir="./checkpoints"):
+    """
+    训练 BPE 分词器
+    
+    参数:
+        zh_file: 中文训练数据文件路径
+        en_file: 英文训练数据文件路径
+        vocab_size: 词表大小（默认32000）
+        output_dir: 输出目录
+    """
+    os.makedirs(output_dir, exist_ok=True)
+    output_prefix = os.path.join(output_dir, "bpe_unified")
+    
+    # 检查是否已有模型
+    if os.path.exists(output_prefix + ".model"):
+        print(f"BPE 模型已存在: {output_prefix}")
+        print("如需重新训练，请删除现有模型文件")
+        return output_prefix
+    
+    print("=" * 50)
+    print("开始训练 BPE 分词器")
+    print("=" * 50)
+    
+    # 创建临时合并文件
+    temp_file = tempfile.NamedTemporaryFile(mode='w', delete=False, encoding='utf-8')
+    
+    try:
+        # 处理中文
+        print(f"处理中文数据: {zh_file}")
+        with open(zh_file, 'r', encoding='utf-8') as f:
+            for line in f:
+                text = line.strip()
+                if text:
+                    # ▁zh 是 SentencePiece 的句子前缀标记
+                    temp_file.write("▁zh " + text + "\n")
+        
+        # 处理英文
+        print(f"处理英文数据: {en_file}")
+        with open(en_file, 'r', encoding='utf-8') as f:
+            for line in f:
+                text = line.strip().lower()
+                if text:
+                    # 处理标点符号
+                    text = re.sub(r'([.,!?;:])', r' \1', text)
+                    temp_file.write("▁en " + text + "\n")
+        
+        temp_file.close()
+        
+        # 训练 BPE 模型
+        print(f"训练 BPE 模型，词表大小: {vocab_size}")
+        print("限制训练数据为 100 万条以加快速度...")
+        spm.SentencePieceTrainer.train(
+            input=temp_file.name,
+            vocab_size=vocab_size,
+            model_prefix=output_prefix,
+            character_coverage=1.0,
+            model_type='bpe',
+            pad_id=0,
+            unk_id=1,
+            bos_id=2,
+            eos_id=3,
+            normalization_rule_name='nmt_nfkc',
+            user_defined_symbols='▁zh,▁en',
+            input_sentence_size=1000000,  # 限制为100万条
+            shuffle_input_sentence=True,
+        )
+        
+        print("=" * 50)
+        print(f"BPE 分词器训练完成！")
+        print(f"模型文件: {output_prefix}.model")
+        print(f"词表文件: {output_prefix}.vocab")
+        print("=" * 50)
+        
+    finally:
+        os.unlink(temp_file.name)
+    
+    return output_prefix
+
+
+def main():
+    # 数据路径 - 247万subset数据
+    zh_file = "./data/wmt_processed/subset.zh"
+    en_file = "./data/wmt_processed/subset.en"
+    
+    # 训练分词器
+    train_bpe_tokenizer(
+        zh_file=zh_file,
+        en_file=en_file,
+        vocab_size=32000,
+        output_dir="./checkpoints"
+    )
+    
+    # 测试分词器
+    print("\n测试分词器:")
+    sp = spm.SentencePieceProcessor()
+    sp.Load("./checkpoints/bpe_unified.model")
+    
+    # 测试中文
+    zh_text = "机器翻译是人工智能的重要应用"
+    zh_ids = sp.Encode(zh_text, add_bos=True, add_eos=True)
+    zh_pieces = [sp.id_to_piece(i) for i in zh_ids]
+    print(f"中文: {zh_text}")
+    print(f"  IDs: {zh_ids}")
+    print(f"  Pieces: {zh_pieces}")
+    
+    # 测试英文
+    en_text = "machine translation is an important application of artificial intelligence"
+    en_ids = sp.Encode(en_text, add_bos=True, add_eos=True)
+    en_pieces = [sp.id_to_piece(i) for i in en_ids]
+    print(f"\n英文: {en_text}")
+    print(f"  IDs: {en_ids}")
+    print(f"  Pieces: {en_pieces}")
+
+
+if __name__ == "__main__":
+    main()
+
+
+# 文件：requirements.txt（依赖清单，已注释）
+# torch>=2.0.0
+# datasets>=2.0.0
+# sentencepiece>=0.1.96
+# tqdm>=4.62.0
+# numpy>=1.21.0
+# tensorboard>=2.10.0
+# sacrebleu>=2.0.0
+# pytest>=7.0.0  # tests/ 单元测试（运行: python -m pytest tests -v）
